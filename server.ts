@@ -10,6 +10,7 @@ import {
   DEFAULT_BELL_RANDOMIZER_CONFIG,
   DEFAULT_REMOTE_BELLS_URL,
   DEFAULT_TV_DISPLAY_CONFIG,
+  DEFAULT_TV_SLIDESHOW_CONFIG,
   INITIAL_CONFIG,
 } from './src/data/defaultConfig';
 import { PRESET_SOUNDS, getPresetWavBytes } from './src/utils/wavGenerator';
@@ -36,8 +37,20 @@ import {
   SystemMetricsPoint,
   SystemStatus,
   TerminalStatusInfo,
+  TvAnnouncementTheme,
+  TvDateFormat,
   TvDisplayConfig,
+  TvDisplayMode,
   TvPublicData,
+  TvShowDuring,
+  TvSlideBarPosition,
+  TvSlideBarScale,
+  TvSlideFitMode,
+  TvWeatherData,
+  TvWeatherIconType,
+  TvSlideItem,
+  TvSlideType,
+  TvSlideshowConfig,
   UserAccountPublic,
 } from './src/types/bell';
 import { ALL_PERMISSION_KEYS } from './src/utils/permissions';
@@ -46,11 +59,12 @@ const app = express();
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 const isProduction = process.env.NODE_ENV === 'production';
 
-// Support JSON payload up to 25MB for audio uploads
-app.use(express.json({ limit: '25mb' }));
+// Support JSON payload up to 50MB for audio and PDF/image slideshow uploads
+app.use(express.json({ limit: '50mb' }));
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const SOUNDS_DIR = path.resolve(DATA_DIR, 'sounds');
+const TV_MEDIA_DIR = path.resolve(DATA_DIR, 'tv_media');
 const CONFIG_FILE = path.resolve(DATA_DIR, 'config.json');
 const HISTORY_FILE = path.resolve(DATA_DIR, 'history.json');
 const CUSTOM_SOUNDS_FILE = path.resolve(DATA_DIR, 'custom_sounds.json');
@@ -64,24 +78,38 @@ if (!fs.existsSync(DATA_DIR)) {
 if (!fs.existsSync(SOUNDS_DIR)) {
   fs.mkdirSync(SOUNDS_DIR, { recursive: true });
 }
+if (!fs.existsSync(TV_MEDIA_DIR)) {
+  fs.mkdirSync(TV_MEDIA_DIR, { recursive: true });
+}
 
 // Ensure preset WAV files are written to disk for Linux audio players
-console.log('[HarmoniaBell] Sprawdzanie i generowanie plików WAV dla Debiana...');
+console.log('[ZSMEBellController] Sprawdzanie i generowanie plików WAV dla Debiana...');
 for (const preset of PRESET_SOUNDS) {
   const wavPath = path.join(SOUNDS_DIR, `${preset.id}.wav`);
   if (!fs.existsSync(wavPath)) {
     try {
       const bytes = getPresetWavBytes(preset.id);
       fs.writeFileSync(wavPath, Buffer.from(bytes));
-      console.log(`[HarmoniaBell] Wygenerowano dźwięk: ${preset.id}.wav`);
+      console.log(`[ZSMEBellController] Wygenerowano dźwięk: ${preset.id}.wav`);
     } catch (err) {
       console.error(`Błąd generowania dźwięku ${preset.id}:`, err);
     }
   }
 }
 
-// Serve audio files statically
+// Serve audio and TV slideshow media files statically
 app.use('/sounds', express.static(SOUNDS_DIR));
+app.use(
+  '/tv-media',
+  express.static(TV_MEDIA_DIR, {
+    setHeaders: (res) => {
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+    },
+  })
+);
+app.use('/tv-media', (_req, res) => {
+  res.status(404).json({ error: 'Plik multimedialny nie istnieje.' });
+});
 
 // Load or initialize config
 let config: AppConfig = INITIAL_CONFIG;
@@ -102,6 +130,11 @@ if (fs.existsSync(CONFIG_FILE)) {
     config.tvDisplay = {
       ...DEFAULT_TV_DISPLAY_CONFIG,
       ...(parsed.tvDisplay && typeof parsed.tvDisplay === 'object' ? parsed.tvDisplay : {}),
+    };
+    config.tvSlideshow = {
+      ...DEFAULT_TV_SLIDESHOW_CONFIG,
+      ...(parsed.tvSlideshow && typeof parsed.tvSlideshow === 'object' ? parsed.tvSlideshow : {}),
+      slides: Array.isArray(parsed.tvSlideshow?.slides) ? parsed.tvSlideshow.slides : [],
     };
     config.remoteBellsUrl =
       typeof parsed.remoteBellsUrl === 'string' && parsed.remoteBellsUrl.trim()
@@ -190,6 +223,7 @@ interface AuthStore {
   groups: PermissionGroup[];
   users: UserAccountRecord[];
   migratedTerminalPerm?: boolean;
+  migratedTvShowPerm?: boolean;
 }
 
 interface AuthenticatedContext {
@@ -240,9 +274,9 @@ function createDefaultGroups(): PermissionGroup[] {
     {
       id: 'grp_sekretariat',
       name: 'Sekretariat / Dyrekcja',
-      description: 'Edycja harmonogramów lekcji, kalendarza dni wolnych, wyciszenie i podgląd dziennika.',
+      description: 'Edycja harmonogramów lekcji, kalendarza dni wolnych, pokazu TV, wyciszenie i podgląd dziennika.',
       isSystem: false,
-      permissions: ['dashboard_view', 'manual_bell', 'schedules_edit', 'calendar_edit', 'logs_view'],
+      permissions: ['dashboard_view', 'manual_bell', 'schedules_edit', 'calendar_edit', 'tv_show_edit', 'logs_view'],
     },
   ];
 }
@@ -277,7 +311,9 @@ if (fs.existsSync(AUTH_FILE)) {
         groups: raw.groups.length > 0 ? raw.groups : createDefaultGroups(),
         users: raw.users,
         migratedTerminalPerm: Boolean(raw.migratedTerminalPerm),
+        migratedTvShowPerm: Boolean(raw.migratedTvShowPerm),
       };
+      let authDirty = false;
       if (!authStore.migratedTerminalPerm) {
         const adminGrp = authStore.groups.find((g) => g.id === 'grp_admin');
         if (
@@ -289,6 +325,23 @@ if (fs.existsSync(AUTH_FILE)) {
           adminGrp.permissions.push('terminal_access');
         }
         authStore.migratedTerminalPerm = true;
+        authDirty = true;
+      }
+      if (!authStore.migratedTvShowPerm) {
+        for (const grp of authStore.groups) {
+          if (
+            (grp.id === 'grp_admin' ||
+              grp.permissions.includes('volume_edit') ||
+              grp.permissions.includes('users_manage')) &&
+            !grp.permissions.includes('tv_show_edit')
+          ) {
+            grp.permissions.push('tv_show_edit');
+          }
+        }
+        authStore.migratedTvShowPerm = true;
+        authDirty = true;
+      }
+      if (authDirty) {
         fs.writeFileSync(AUTH_FILE, JSON.stringify(authStore, null, 2));
       }
     } else {
@@ -532,7 +585,7 @@ function detectLinuxAudioPlayer(): string {
 }
 
 const detectedAudioTool = detectLinuxAudioPlayer();
-console.log(`[HarmoniaBell] Wykryty silnik audio Linux: ${detectedAudioTool}`);
+console.log(`[ZSMEBellController] Wykryty silnik audio Linux: ${detectedAudioTool}`);
 
 // Audio playback on Linux
 function playSoundOnLinux(
@@ -566,7 +619,7 @@ function playSoundOnLinux(
 
     if (tool === 'simulation_mode' || process.platform === 'win32' || process.platform === 'darwin') {
       // Emulate playback on platforms without linux PA or in container without hardware card
-      console.log(`[HarmoniaBell - Audio Simulation] Odtwarzanie dźwięku: ${filePath} (Głośność: ${volumePercent}%)`);
+      console.log(`[ZSMEBellController - Audio Simulation] Odtwarzanie dźwięku: ${filePath} (Głośność: ${volumePercent}%)`);
       return resolve({ success: true, tool: 'simulation_mode' });
     }
 
@@ -589,7 +642,7 @@ function playSoundOnLinux(
 
     exec(cmd, (error) => {
       if (error) {
-        console.warn(`[HarmoniaBell] Odtwarzacz ${tool} zwrócił kod wyjścia:`, error.message);
+        console.warn(`[ZSMEBellController] Odtwarzacz ${tool} zwrócił kod wyjścia:`, error.message);
         resolve({ success: false, tool, error: error.message });
       } else {
         resolve({ success: true, tool });
@@ -674,7 +727,7 @@ function stopRadioStream(reason?: string, logStop: boolean = true): void {
   };
 
   if (wasPlaying && logStop) {
-    console.log(`[HarmoniaBell - Radio] Zatrzymano: ${prevStationName} (${reason || 'stop'})`);
+    console.log(`[ZSMEBellController - Radio] Zatrzymano: ${prevStationName} (${reason || 'stop'})`);
     logRadioEvent(
       'radio_stop',
       prevMode === 'auto_break' ? 'Zakończenie radia na przerwie' : 'Zatrzymanie radia',
@@ -702,7 +755,7 @@ function startRadioStream(
       : detectedRadioTool;
 
   if (tool === 'simulation_mode' || process.platform === 'win32' || process.platform === 'darwin') {
-    console.log(`[HarmoniaBell - Radio Simulation] Start strumienia: ${station.name} (${station.streamUrl}) Głośność: ${vol}%`);
+    console.log(`[ZSMEBellController - Radio Simulation] Start strumienia: ${station.name} (${station.streamUrl}) Głośność: ${vol}%`);
     radioStatus = {
       isPlaying: true,
       stationId: station.id,
@@ -757,12 +810,12 @@ function startRadioStream(
         }
       }
       if (code && code !== 0 && code !== 143) {
-        console.warn(`[HarmoniaBell - Radio] Proces ${tool} zakończony kodem ${code}`);
+        console.warn(`[ZSMEBellController - Radio] Proces ${tool} zakończony kodem ${code}`);
       }
     });
 
     child.on('error', (err) => {
-      console.error(`[HarmoniaBell - Radio] Błąd uruchomienia ${tool}:`, err.message);
+      console.error(`[ZSMEBellController - Radio] Błąd uruchomienia ${tool}:`, err.message);
       if (radioProcess === child) {
         radioProcess = null;
       }
@@ -779,7 +832,7 @@ function startRadioStream(
       tool,
     };
 
-    console.log(`[HarmoniaBell - Radio] Odtwarzanie (${tool}): ${station.name} -> ${station.streamUrl} (${vol}%)`);
+    console.log(`[ZSMEBellController - Radio] Odtwarzanie (${tool}): ${station.name} -> ${station.streamUrl} (${vol}%)`);
     logRadioEvent(
       'radio_start',
       mode === 'auto_break' ? 'Radio na przerwie (auto)' : 'Radio uruchomione ręcznie',
@@ -2519,7 +2572,7 @@ setInterval(async () => {
         stopRadioStream('Dzwonek na lekcję');
       }
       const resolvedStart = resolveEffectiveBellSound('start', item.startSoundId, config.defaultStartSoundId, now);
-      console.log(`[HarmoniaBell] DZWONEK START: ${item.name} o ${timeKey} (${resolvedStart.soundName})`);
+      console.log(`[ZSMEBellController] DZWONEK START: ${item.name} o ${timeKey} (${resolvedStart.soundName})`);
       const res = await playSoundOnLinux(resolvedStart.soundId, currentVolume);
 
       history.unshift({
@@ -2540,7 +2593,7 @@ setInterval(async () => {
     // 2. Check end bell
     if (item.endTime === timeKey) {
       const resolvedEnd = resolveEffectiveBellSound('end', item.endSoundId, config.defaultEndSoundId, now);
-      console.log(`[HarmoniaBell] DZWONEK KONIEC: ${item.name} o ${timeKey} (${resolvedEnd.soundName})`);
+      console.log(`[ZSMEBellController] DZWONEK KONIEC: ${item.name} o ${timeKey} (${resolvedEnd.soundName})`);
       const res = await playSoundOnLinux(resolvedEnd.soundId, currentVolume);
 
       history.unshift({
@@ -2578,7 +2631,7 @@ setInterval(async () => {
             config.defaultWarningSoundId,
             now
           );
-          console.log(`[HarmoniaBell] DZWONEK PRZYWOŁAWCZY przed: ${item.name} o ${timeKey}`);
+          console.log(`[ZSMEBellController] DZWONEK PRZYWOŁAWCZY przed: ${item.name} o ${timeKey}`);
           const res = await playSoundOnLinux(resolvedWarn.soundId, Math.max(50, currentVolume - 10));
 
           history.unshift({
@@ -2950,16 +3003,217 @@ app.delete('/api/admin/users/:id', requireAnyPermission(['users_manage']), (req:
   res.json({ success: true });
 });
 
+const WEATHER_CACHE_TTL_MS = 15 * 60 * 1000;
+let weatherCache: {
+  key: string;
+  fetchedAtMs: number;
+  data: TvWeatherData;
+} | null = null;
+let weatherInFlight: Promise<TvWeatherData | null> | null = null;
+
+function mapWmoWeatherCode(code: number): { iconType: TvWeatherIconType; label: string } {
+  if (code === 0) return { iconType: 'sun', label: 'Bezchmurnie' };
+  if (code === 1 || code === 2) return { iconType: 'partly_cloudy', label: 'Lekkie zachmurzenie' };
+  if (code === 3) return { iconType: 'cloud', label: 'Pochmurno' };
+  if (code === 45 || code === 48) return { iconType: 'fog', label: 'Mgła' };
+  if ([51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82].includes(code)) {
+    return { iconType: 'rain', label: code >= 63 || code >= 81 ? 'Opady deszczu' : 'Lekki deszcz / mżawka' };
+  }
+  if ([71, 73, 75, 77, 85, 86].includes(code)) {
+    return { iconType: 'snow', label: 'Opady śniegu' };
+  }
+  if ([95, 96, 99].includes(code)) {
+    return { iconType: 'storm', label: 'Burza' };
+  }
+  return { iconType: 'cloud', label: 'Zmienna pogoda' };
+}
+
+async function geocodeCityOpenMeteo(
+  query: string
+): Promise<{ name: string; admin1?: string; country?: string; latitude: number; longitude: number }[]> {
+  const clean = query.trim().slice(0, 80);
+  if (clean.length < 2) return [];
+  const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(
+    clean
+  )}&count=6&language=pl&format=json`;
+  const resp = await fetch(url, { signal: AbortSignal.timeout(4000) });
+  if (!resp.ok) return [];
+  const json = (await resp.json()) as {
+    results?: Array<{
+      name?: string;
+      admin1?: string;
+      country?: string;
+      latitude?: number;
+      longitude?: number;
+    }>;
+  };
+  if (!Array.isArray(json.results)) return [];
+  return json.results
+    .filter(
+      (r) =>
+        typeof r.name === 'string' &&
+        typeof r.latitude === 'number' &&
+        typeof r.longitude === 'number'
+    )
+    .map((r) => ({
+      name: r.name as string,
+      admin1: typeof r.admin1 === 'string' ? r.admin1 : undefined,
+      country: typeof r.country === 'string' ? r.country : undefined,
+      latitude: r.latitude as number,
+      longitude: r.longitude as number,
+    }));
+}
+
+async function fetchWeatherOpenMeteo(
+  cityName: string,
+  lat: number,
+  lon: number
+): Promise<TvWeatherData | null> {
+  const url = `https://api.open-meteo.com/v1/forecast?latitude=${encodeURIComponent(
+    lat.toFixed(4)
+  )}&longitude=${encodeURIComponent(
+    lon.toFixed(4)
+  )}&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m&timezone=auto`;
+
+  const resp = await fetch(url, { signal: AbortSignal.timeout(4000) });
+  if (!resp.ok) return null;
+  const json = (await resp.json()) as {
+    current?: {
+      temperature_2m?: number;
+      apparent_temperature?: number;
+      weather_code?: number;
+      wind_speed_10m?: number;
+    };
+  };
+  const current = json.current;
+  if (!current || typeof current.temperature_2m !== 'number') return null;
+
+  const wmoCode = typeof current.weather_code === 'number' ? current.weather_code : 3;
+  const mapped = mapWmoWeatherCode(wmoCode);
+
+  return {
+    city: cityName,
+    temperatureC: Math.round(current.temperature_2m * 10) / 10,
+    apparentTemperatureC:
+      typeof current.apparent_temperature === 'number'
+        ? Math.round(current.apparent_temperature * 10) / 10
+        : undefined,
+    weatherCode: wmoCode,
+    iconType: mapped.iconType,
+    conditionLabel: mapped.label,
+    windSpeedKmh:
+      typeof current.wind_speed_10m === 'number' ? Math.round(current.wind_speed_10m) : undefined,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+async function getWeatherForTvDisplay(tvDisplay: TvDisplayConfig): Promise<TvWeatherData | null> {
+  if (!tvDisplay.weatherEnabled) return null;
+  const city = (tvDisplay.weatherCity || DEFAULT_TV_DISPLAY_CONFIG.weatherCity || 'Warszawa').trim();
+  let lat = typeof tvDisplay.weatherLatitude === 'number' ? tvDisplay.weatherLatitude : null;
+  let lon = typeof tvDisplay.weatherLongitude === 'number' ? tvDisplay.weatherLongitude : null;
+
+  const cacheKey = `${city.toLowerCase()}|${lat !== null ? lat.toFixed(3) : 'auto'}|${
+    lon !== null ? lon.toFixed(3) : 'auto'
+  }`;
+  const nowMs = Date.now();
+
+  if (weatherCache && weatherCache.key === cacheKey && nowMs - weatherCache.fetchedAtMs < WEATHER_CACHE_TTL_MS) {
+    return weatherCache.data;
+  }
+
+  const runRefresh = async (): Promise<TvWeatherData | null> => {
+    try {
+      if (lat === null || lon === null) {
+        const found = await geocodeCityOpenMeteo(city);
+        if (found.length === 0) return null;
+        lat = found[0].latitude;
+        lon = found[0].longitude;
+      }
+      const data = await fetchWeatherOpenMeteo(city, lat, lon);
+      if (data) {
+        weatherCache = { key: cacheKey, fetchedAtMs: Date.now(), data };
+      }
+      return data;
+    } catch {
+      return weatherCache && weatherCache.key === cacheKey ? weatherCache.data : null;
+    } finally {
+      weatherInFlight = null;
+    }
+  };
+
+  if (!weatherInFlight) {
+    weatherInFlight = runRefresh();
+  }
+
+  // If stale cache matches same city/coords, return stale immediately while refresh runs in background
+  if (weatherCache && weatherCache.key === cacheKey) {
+    return weatherCache.data;
+  }
+
+  // Cold cache: wait briefly so initial TV load doesn't block if school has no external internet
+  return Promise.race([
+    weatherInFlight,
+    new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+  ]);
+}
+
+app.get(
+  '/api/tv-weather/search',
+  requireAnyPermission(['volume_edit', 'schedules_edit', 'tv_show_edit', 'users_manage']),
+  async (req: Request, res: Response) => {
+    try {
+      const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+      if (q.length < 2) {
+        return res.status(400).json({ error: 'Wpisz co najmniej 2 znaki nazwy miejscowości.' });
+      }
+      const results = await geocodeCityOpenMeteo(q);
+      res.json({ results });
+    } catch {
+      res.status(502).json({ error: 'Nie udało się pobrać listy miejscowości z serwisu pogodowego.' });
+    }
+  }
+);
+
+app.get(
+  '/api/tv-weather/preview',
+  requireAnyPermission(['volume_edit', 'schedules_edit', 'tv_show_edit', 'users_manage']),
+  async (req: Request, res: Response) => {
+    try {
+      const city = sanitizeTvText(req.query.city, 'Warszawa', 80) || 'Warszawa';
+      const lat = Number(req.query.lat);
+      const lon = Number(req.query.lon);
+      if (!Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lon) || lon < -180 || lon > 180) {
+        return res.status(400).json({ error: 'Nieprawidłowe współrzędne geograficzne.' });
+      }
+      const weather = await fetchWeatherOpenMeteo(city, lat, lon);
+      if (!weather) {
+        return res.status(502).json({ error: 'Brak odpowiedzi z serwisu pogodowego.' });
+      }
+      res.json({ weather });
+    } catch {
+      res.status(502).json({ error: 'Nie udało się pobrać aktualnej pogody.' });
+    }
+  }
+);
+
 // Public read-only status & TV display data (no auth required for /tv kiosk screens)
 app.get('/api/status', (_req: Request, res: Response) => {
   res.json(computeSystemStatus());
 });
 
-app.get('/api/tv-data', (_req: Request, res: Response) => {
+app.get('/api/tv-data', async (_req: Request, res: Response) => {
   const now = new Date();
   const { profile } = getActiveProfileForNow(now);
   const activeProfile =
     profile || config.schedules.find((s) => s.id === config.activeProfileId) || config.schedules[0];
+
+  const mergedTvDisplay: TvDisplayConfig = {
+    ...DEFAULT_TV_DISPLAY_CONFIG,
+    ...(config.tvDisplay || {}),
+  };
+
+  const weather = await getWeatherForTvDisplay(mergedTvDisplay);
 
   const payload: TvPublicData = {
     schoolName: config.schoolName,
@@ -2972,10 +3226,14 @@ app.get('/api/tv-data', (_req: Request, res: Response) => {
       genre: s.genre,
     })),
     defaultRadioStationId: config.defaultRadioStationId,
-    tvDisplay: {
-      ...DEFAULT_TV_DISPLAY_CONFIG,
-      ...(config.tvDisplay || {}),
+    tvDisplay: mergedTvDisplay,
+    tvSlideshow: {
+      ...DEFAULT_TV_SLIDESHOW_CONFIG,
+      ...(config.tvSlideshow || {}),
+      slides: Array.isArray(config.tvSlideshow?.slides) ? config.tvSlideshow.slides : [],
     },
+    weather,
+    serverTime: now.toISOString(),
   };
   res.json(payload);
 });
@@ -2999,6 +3257,34 @@ function sanitizeTvDisplayConfig(raw: unknown): TvDisplayConfig | null {
     ...DEFAULT_TV_DISPLAY_CONFIG,
     ...(config.tvDisplay || {}),
   };
+
+  const validDateFormats: TvDateFormat[] = ['full', 'short', 'numeric'];
+  const validBarPositions: TvSlideBarPosition[] = ['bottom', 'top'];
+  const validBarScales: TvSlideBarScale[] = ['compact', 'normal', 'large'];
+
+  const rawLat = src.weatherLatitude;
+  const rawLon = src.weatherLongitude;
+  const parsedLat =
+    rawLat === null || rawLat === undefined || rawLat === ''
+      ? null
+      : typeof rawLat === 'number' || typeof rawLat === 'string'
+      ? Number(rawLat)
+      : NaN;
+  const parsedLon =
+    rawLon === null || rawLon === undefined || rawLon === ''
+      ? null
+      : typeof rawLon === 'number' || typeof rawLon === 'string'
+      ? Number(rawLon)
+      : NaN;
+
+  const weatherLatitude =
+    parsedLat !== null && Number.isFinite(parsedLat) && parsedLat >= -90 && parsedLat <= 90
+      ? Math.round(parsedLat * 10000) / 10000
+      : null;
+  const weatherLongitude =
+    parsedLon !== null && Number.isFinite(parsedLon) && parsedLon >= -180 && parsedLon <= 180
+      ? Math.round(parsedLon * 10000) / 10000
+      : null;
 
   return {
     headerTitle:
@@ -3031,11 +3317,46 @@ function sanitizeTvDisplayConfig(raw: unknown): TvDisplayConfig | null {
         : base.announcementText,
     showHeader: 'showHeader' in src ? Boolean(src.showHeader) : base.showHeader,
     showDate: 'showDate' in src ? Boolean(src.showDate) : base.showDate,
+    dateFormat:
+      'dateFormat' in src && validDateFormats.includes(src.dateFormat as TvDateFormat)
+        ? (src.dateFormat as TvDateFormat)
+        : base.dateFormat || 'full',
     showClockSeconds: 'showClockSeconds' in src ? Boolean(src.showClockSeconds) : base.showClockSeconds,
     showProgressBar: 'showProgressBar' in src ? Boolean(src.showProgressBar) : base.showProgressBar,
     showNextBellBlock: 'showNextBellBlock' in src ? Boolean(src.showNextBellBlock) : base.showNextBellBlock,
     showRadioBlock: 'showRadioBlock' in src ? Boolean(src.showRadioBlock) : base.showRadioBlock,
     showScheduleStrip: 'showScheduleStrip' in src ? Boolean(src.showScheduleStrip) : base.showScheduleStrip,
+    slideBarPosition:
+      'slideBarPosition' in src && validBarPositions.includes(src.slideBarPosition as TvSlideBarPosition)
+        ? (src.slideBarPosition as TvSlideBarPosition)
+        : base.slideBarPosition || 'bottom',
+    slideBarScale:
+      'slideBarScale' in src && validBarScales.includes(src.slideBarScale as TvSlideBarScale)
+        ? (src.slideBarScale as TvSlideBarScale)
+        : base.slideBarScale || 'normal',
+    slideBarShowSchoolName:
+      'slideBarShowSchoolName' in src ? Boolean(src.slideBarShowSchoolName) : base.slideBarShowSchoolName ?? true,
+    slideBarShowDate:
+      'slideBarShowDate' in src ? Boolean(src.slideBarShowDate) : base.slideBarShowDate ?? true,
+    slideBarShowClock:
+      'slideBarShowClock' in src ? Boolean(src.slideBarShowClock) : base.slideBarShowClock ?? true,
+    slideBarShowBellStatus:
+      'slideBarShowBellStatus' in src ? Boolean(src.slideBarShowBellStatus) : base.slideBarShowBellStatus ?? true,
+    slideBarShowWeather:
+      'slideBarShowWeather' in src ? Boolean(src.slideBarShowWeather) : base.slideBarShowWeather ?? true,
+    slideBarCustomText:
+      'slideBarCustomText' in src
+        ? sanitizeTvText(src.slideBarCustomText, '', 180)
+        : base.slideBarCustomText || '',
+    weatherEnabled: 'weatherEnabled' in src ? Boolean(src.weatherEnabled) : Boolean(base.weatherEnabled),
+    weatherCity:
+      'weatherCity' in src
+        ? sanitizeTvText(src.weatherCity, base.weatherCity || 'Warszawa', 80) || 'Warszawa'
+        : base.weatherCity || 'Warszawa',
+    weatherLatitude: 'weatherLatitude' in src ? weatherLatitude : base.weatherLatitude ?? null,
+    weatherLongitude: 'weatherLongitude' in src ? weatherLongitude : base.weatherLongitude ?? null,
+    weatherShowWind:
+      'weatherShowWind' in src ? Boolean(src.weatherShowWind) : base.weatherShowWind ?? true,
     backgroundColor: sanitizeHexColor(src.backgroundColor, base.backgroundColor),
     panelColor: sanitizeHexColor(src.panelColor, base.panelColor),
     textColor: sanitizeHexColor(src.textColor, base.textColor),
@@ -3083,9 +3404,158 @@ const CONFIG_KEY_PERMISSIONS: Record<string, PermissionKey[]> = {
   amplifierRespectHolidays: ['schedules_edit', 'volume_edit'],
   amplifierSchedule: ['schedules_edit', 'volume_edit'],
   tvDisplay: ['volume_edit', 'schedules_edit', 'users_manage'],
+  tvSlideshow: ['tv_show_edit', 'volume_edit', 'schedules_edit', 'users_manage'],
   remoteBellsUrl: ['sounds_manage', 'schedules_edit'],
   bellRandomizer: ['sounds_manage', 'schedules_edit'],
 };
+
+function sanitizeSlideDateTime(val: unknown): string | null {
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  if (!trimmed) return null;
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(trimmed)) {
+    return trimmed.slice(0, 16);
+  }
+  return null;
+}
+
+function validateHttpUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2000) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeTvSlideshowConfig(raw: unknown): { ok: true; value: TvSlideshowConfig } | { ok: false; error: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: 'Nieprawidłowy format konfiguracji pokazu TV.' };
+  }
+  const src = raw as Record<string, unknown>;
+  const validDisplayModes: TvDisplayMode[] = ['bells_only', 'interleaved', 'slides_with_bar', 'slides_only'];
+  const validShowDuring: TvShowDuring[] = ['always', 'breaks_only', 'outside_lessons'];
+  const validTypes: TvSlideType[] = ['image', 'pdf', 'url', 'announcement'];
+  const validFits: TvSlideFitMode[] = ['contain', 'cover'];
+  const validThemes: TvAnnouncementTheme[] = ['amber', 'emerald', 'sky', 'rose', 'slate'];
+
+  const displayMode = validDisplayModes.includes(src.displayMode as TvDisplayMode)
+    ? (src.displayMode as TvDisplayMode)
+    : DEFAULT_TV_SLIDESHOW_CONFIG.displayMode;
+  const showDuring = validShowDuring.includes(src.showDuring as TvShowDuring)
+    ? (src.showDuring as TvShowDuring)
+    : DEFAULT_TV_SLIDESHOW_CONFIG.showDuring;
+
+  const bellsDurationNum = Number(src.bellsDurationSeconds);
+  const bellsDurationSeconds = Number.isFinite(bellsDurationNum)
+    ? Math.min(600, Math.max(3, Math.round(bellsDurationNum)))
+    : DEFAULT_TV_SLIDESHOW_CONFIG.bellsDurationSeconds;
+
+  const rawSlides = Array.isArray(src.slides) ? src.slides.slice(0, 200) : [];
+  const sanitizedSlides: TvSlideItem[] = [];
+
+  for (let i = 0; i < rawSlides.length; i++) {
+    const item = rawSlides[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const s = item as Record<string, unknown>;
+    const type = validTypes.includes(s.type as TvSlideType) ? (s.type as TvSlideType) : null;
+    if (!type) continue;
+
+    const id =
+      typeof s.id === 'string' && /^[a-zA-Z0-9_-]{3,80}$/.test(s.id.trim())
+        ? s.id.trim()
+        : `slide_${Date.now()}_${i}`;
+    const title = sanitizeTvText(s.title, `Slajd ${i + 1}`, 140) || `Slajd ${i + 1}`;
+    const durationNum = Number(s.durationSeconds);
+    const durationSeconds = Number.isFinite(durationNum)
+      ? Math.min(3600, Math.max(2, Math.round(durationNum)))
+      : 10;
+
+    const publishStart = sanitizeSlideDateTime(s.publishStart);
+    const publishEnd = sanitizeSlideDateTime(s.publishEnd);
+    const fitMode = validFits.includes(s.fitMode as TvSlideFitMode) ? (s.fitMode as TvSlideFitMode) : 'contain';
+
+    const cleanSlide: TvSlideItem = {
+      id,
+      title,
+      type,
+      enabled: typeof s.enabled === 'boolean' ? s.enabled : true,
+      durationSeconds,
+      publishStart,
+      publishEnd,
+      fitMode,
+      createdAt: typeof s.createdAt === 'string' ? s.createdAt : new Date().toISOString(),
+    };
+
+    if (type === 'image' || type === 'pdf') {
+      const safeBase =
+        typeof s.mediaFilename === 'string'
+          ? path.basename(s.mediaFilename.trim())
+          : typeof s.mediaUrl === 'string'
+          ? path.basename(s.mediaUrl.trim())
+          : '';
+      if (!safeBase || !/^[a-zA-Z0-9._-]+$/.test(safeBase)) {
+        return { ok: false, error: `Slajd „${title}” nie ma prawidłowego pliku multimedialnego.` };
+      }
+      cleanSlide.mediaFilename = safeBase;
+      cleanSlide.mediaUrl = `/tv-media/${safeBase}`;
+      if (type === 'pdf') {
+        const pagesNum = Number(s.pageCount);
+        cleanSlide.pageCount = Number.isFinite(pagesNum) ? Math.min(500, Math.max(1, Math.round(pagesNum))) : 1;
+      }
+    } else if (type === 'url') {
+      const validUrl = validateHttpUrl(s.url);
+      if (!validUrl) {
+        return {
+          ok: false,
+          error: `Slajd „${title}” ma nieprawidłowy adres URL (wymagany protokół http:// lub https://).`,
+        };
+      }
+      cleanSlide.url = validUrl;
+    } else if (type === 'announcement') {
+      cleanSlide.textTitle = sanitizeTvText(s.textTitle, title, 160) || title;
+      cleanSlide.textBody =
+        typeof s.textBody === 'string' ? s.textBody.trim().slice(0, 1200) : '';
+      cleanSlide.textTheme = validThemes.includes(s.textTheme as TvAnnouncementTheme)
+        ? (s.textTheme as TvAnnouncementTheme)
+        : 'amber';
+    }
+
+    sanitizedSlides.push(cleanSlide);
+  }
+
+  const pinnedRaw = typeof src.pinnedSlideId === 'string' ? src.pinnedSlideId.trim() : null;
+  const pinnedSlideId =
+    pinnedRaw && sanitizedSlides.some((sl) => sl.id === pinnedRaw) ? pinnedRaw : null;
+
+  return {
+    ok: true,
+    value: {
+      enabled: typeof src.enabled === 'boolean' ? src.enabled : true,
+      displayMode,
+      bellsDurationSeconds,
+      showDuring,
+      showClockBarOnSlides:
+        typeof src.showClockBarOnSlides === 'boolean'
+          ? src.showClockBarOnSlides
+          : DEFAULT_TV_SLIDESHOW_CONFIG.showClockBarOnSlides,
+      showSlideProgress:
+        typeof src.showSlideProgress === 'boolean'
+          ? src.showSlideProgress
+          : DEFAULT_TV_SLIDESHOW_CONFIG.showSlideProgress,
+      transition: src.transition === 'none' ? 'none' : 'fade',
+      pinnedSlideId,
+      updatedAt: new Date().toISOString(),
+      slides: sanitizedSlides,
+    },
+  };
+}
 
 app.post('/api/config', requireAuth, (req: AuthenticatedRequest, res: Response) => {
   try {
@@ -3143,10 +3613,41 @@ app.post('/api/config', requireAuth, (req: AuthenticatedRequest, res: Response) 
       incoming.bellRandomizer = sanitizedRand;
     }
 
+    let removedMediaFiles: string[] = [];
+    if ('tvSlideshow' in incoming && incoming.tvSlideshow !== undefined) {
+      const sanitizedShow = sanitizeTvSlideshowConfig(incoming.tvSlideshow);
+      if (!sanitizedShow.ok) {
+        return res.status(400).json({ success: false, error: sanitizedShow.error });
+      }
+      const prevFiles = new Set(
+        (config.tvSlideshow?.slides || [])
+          .map((s) => s.mediaFilename)
+          .filter((f): f is string => Boolean(f))
+      );
+      const nextFiles = new Set(
+        sanitizedShow.value.slides
+          .map((s) => s.mediaFilename)
+          .filter((f): f is string => Boolean(f))
+      );
+      removedMediaFiles = Array.from(prevFiles).filter((f) => !nextFiles.has(f));
+      incoming.tvSlideshow = sanitizedShow.value;
+    }
+
     config = { ...config, ...incoming } as AppConfig;
     // Allow immediate schedule re-evaluation if amplifier config/schedule changed
     amplifierLastAutoWindowKey = null;
     fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
+
+    // Delete orphaned TV slideshow media files safely inside TV_MEDIA_DIR
+    for (const filename of removedMediaFiles) {
+      const target = path.resolve(TV_MEDIA_DIR, path.basename(filename));
+      if (target.startsWith(TV_MEDIA_DIR + path.sep) && fs.existsSync(target)) {
+        try {
+          fs.unlinkSync(target);
+        } catch {}
+      }
+    }
+
     if ('bellRandomizer' in incoming) {
       evaluateBellRandomizer(new Date(), true);
     }
@@ -3285,6 +3786,116 @@ app.delete('/api/sounds/:id', requireAnyPermission(['sounds_manage']), (req: Req
   res.status(404).json({ error: 'Nie znaleziono pliku' });
 });
 
+// 7a. TV Slideshow Media Upload & Delete (Images & PDFs with magic-byte verification)
+const ALLOWED_TV_MEDIA_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.pdf']);
+const MAX_TV_MEDIA_BYTES = 35 * 1024 * 1024; // 35 MB decoded
+
+function matchesTvMediaMagicBytes(ext: string, buf: Buffer): boolean {
+  if (buf.length < 4) return false;
+  if (ext === '.pdf') {
+    return buf.subarray(0, 5).toString('ascii') === '%PDF-';
+  }
+  if (ext === '.png') {
+    return buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+  }
+  if (ext === '.jpg' || ext === '.jpeg') {
+    return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  }
+  if (ext === '.gif') {
+    const hdr = buf.subarray(0, 4).toString('ascii');
+    return hdr === 'GIF8';
+  }
+  if (ext === '.webp') {
+    return (
+      buf.length >= 12 &&
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP'
+    );
+  }
+  return false;
+}
+
+app.post('/api/tv-show/upload', requireAnyPermission(['tv_show_edit', 'volume_edit']), (req: Request, res: Response) => {
+  try {
+    const { base64Data, filename, pageCount } = req.body || {};
+    if (typeof base64Data !== 'string' || typeof filename !== 'string' || !base64Data.trim()) {
+      return res.status(400).json({ success: false, error: 'Brak danych pliku lub nazwy pliku.' });
+    }
+
+    const ext = path.extname(filename).toLowerCase();
+    if (!ALLOWED_TV_MEDIA_EXTS.has(ext)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Nieobsługiwany format pliku. Dozwolone: JPG, PNG, WEBP, GIF oraz PDF.',
+      });
+    }
+
+    const cleanBase64 = base64Data.replace(/^data:[^;]+;base64,/i, '');
+    const buffer = Buffer.from(cleanBase64, 'base64');
+    if (buffer.length === 0) {
+      return res.status(400).json({ success: false, error: 'Przesłany plik jest pusty.' });
+    }
+    if (buffer.length > MAX_TV_MEDIA_BYTES) {
+      return res.status(400).json({
+        success: false,
+        error: 'Plik przekracza maksymalny rozmiar 35 MB.',
+      });
+    }
+
+    if (!matchesTvMediaMagicBytes(ext, buffer)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Zawartość pliku nie odpowiada wybranemu formatowi obrazu ani dokumentowi PDF.',
+      });
+    }
+
+    const targetFilename = `tv_${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
+    const targetPath = path.resolve(TV_MEDIA_DIR, targetFilename);
+    if (!targetPath.startsWith(TV_MEDIA_DIR + path.sep)) {
+      return res.status(400).json({ success: false, error: 'Nieprawidłowa ścieżka docelowa.' });
+    }
+
+    fs.writeFileSync(targetPath, buffer);
+
+    const isPdf = ext === '.pdf';
+    const parsedPages = Number(pageCount);
+    const resolvedPageCount = isPdf
+      ? Number.isFinite(parsedPages)
+        ? Math.min(500, Math.max(1, Math.round(parsedPages)))
+        : 1
+      : undefined;
+
+    res.json({
+      success: true,
+      filename: targetFilename,
+      mediaUrl: `/tv-media/${targetFilename}`,
+      type: isPdf ? 'pdf' : 'image',
+      sizeBytes: buffer.length,
+      ...(isPdf ? { pageCount: resolvedPageCount } : {}),
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Błąd zapisu pliku pokazu TV.' });
+  }
+});
+
+app.delete('/api/tv-show/media/:filename', requireAnyPermission(['tv_show_edit', 'volume_edit']), (req: Request, res: Response) => {
+  const safeBase = path.basename(req.params.filename || '');
+  if (!safeBase || !/^[a-zA-Z0-9._-]+$/.test(safeBase)) {
+    return res.status(400).json({ success: false, error: 'Nieprawidłowa nazwa pliku.' });
+  }
+  const stillUsed = (config.tvSlideshow?.slides || []).some((s) => s.mediaFilename === safeBase);
+  if (stillUsed) {
+    return res.json({ success: true, skipped: true });
+  }
+  const targetPath = path.resolve(TV_MEDIA_DIR, safeBase);
+  if (targetPath.startsWith(TV_MEDIA_DIR + path.sep) && fs.existsSync(targetPath)) {
+    try {
+      fs.unlinkSync(targetPath);
+    } catch {}
+  }
+  res.json({ success: true });
+});
+
 // 7b. Remote Web Directory Browser, Downloader & Sync (Protected + SSRF/Path hardened)
 const ALLOWED_REMOTE_AUDIO_EXTS = new Set(['.mp3', '.wav', '.ogg', '.flac', '.m4a', '.aac']);
 const MAX_REMOTE_AUDIO_BYTES = 25 * 1024 * 1024;
@@ -3379,7 +3990,7 @@ async function fetchWithSafeRedirects(
         redirect: 'manual',
         signal: controller.signal,
         headers: {
-          'User-Agent': 'HarmoniaBell-Controller/1.0',
+          'User-Agent': 'ZSMEBellController/1.0',
         },
       });
       if (response.status >= 300 && response.status < 400) {
@@ -4241,7 +4852,7 @@ app.post('/api/radio/check-stream', requireAnyPermission(['radio_control']), asy
   try {
     const response = await fetch(streamUrl, {
       method: 'GET',
-      headers: { 'Icy-MetaData': '1', 'User-Agent': 'HarmoniaBell/1.0 (Debian 13)' },
+      headers: { 'Icy-MetaData': '1', 'User-Agent': 'ZSMEBellController/1.0 (Debian 13)' },
       signal: controller.signal,
     });
     clearTimeout(timeout);
@@ -4387,7 +4998,7 @@ app.get('/api/system-metrics', requireAnyPermission(['dashboard_view']), (_req: 
 // 11. Debian 13 configuration exporter (Protected)
 app.get('/api/debian/systemd', requireAnyPermission(['debian_view']), (_req: Request, res: Response) => {
   const systemdService = `[Unit]
-Description=HarmoniaBell - System Bezstresowych Dzwonkow Szkolnych
+Description=ZSMEBellController - System Bezstresowych Dzwonkow Szkolnych
 After=network.target sound.target pulseaudio.service
 Wants=sound.target
 
@@ -4412,7 +5023,7 @@ WantedBy=multi-user.target
 app.get('/api/debian/install-script', requireAnyPermission(['debian_view']), (_req: Request, res: Response) => {
   const bashScript = `#!/usr/bin/env bash
 # ==============================================================================
-# HarmoniaBell - Skrypt instalacyjny dla Linux Debian 13 (Trixie)
+# ZSMEBellController - Skrypt instalacyjny dla Linux Debian 13 (Trixie)
 # Automatyczna instalacja Node.js, bibliotek audio i uslugi systemd
 # ==============================================================================
 set -e
@@ -4440,7 +5051,7 @@ npm run build
 echo "=== [4/5] Konfiguracja autostartu systemd ==="
 cat << 'EOF' > /etc/systemd/system/harmonia-bell.service
 [Unit]
-Description=HarmoniaBell - System Bezstresowych Dzwonkow Szkolnych
+Description=ZSMEBellController - System Bezstresowych Dzwonkow Szkolnych
 After=network.target sound.target pulseaudio.service
 Wants=sound.target
 
@@ -4464,7 +5075,7 @@ systemctl daemon-reload
 systemctl enable harmonia-bell.service
 systemctl restart harmonia-bell.service
 
-echo "=== [5/5] Sukces! HarmoniaBell dziala pod adresem: ==="
+echo "=== [5/5] Sukces! ZSMEBellController dziala pod adresem: ==="
 IP=$(hostname -I | awk '{print $1}')
 echo "http://$IP:3000"
 echo "Status uslugi: systemctl status harmonia-bell"
@@ -4971,7 +5582,7 @@ async function inspectGitUpdateStatus(savedConfig: DebianGitConfig | null): Prom
         gitInfo.note =
           commitsBehind > 0
             ? `Dostępna nowa wersja aplikacji (${commitsBehind} nowych zmian).`
-            : 'Aplikacja HarmoniaBell jest aktualna względem repozytorium.';
+            : 'Aplikacja ZSMEBellController jest aktualna względem repozytorium.';
       } else if (!headExists && upstreamRes.ok) {
         gitInfo.remoteCommit = upstreamRes.stdout;
         gitInfo.commitsBehind = 1;
@@ -5123,7 +5734,7 @@ async function startDebianUpdateJob(target: 'all' | 'app' | 'system') {
     let appFilesChanged = false;
 
     if (target === 'all' || target === 'app') {
-      appendUpdateLog('Sprawdzanie repozytorium aplikacji HarmoniaBell...');
+      appendUpdateLog('Sprawdzanie repozytorium aplikacji ZSMEBellController...');
       const savedGitConfig = loadDebianGitConfig();
       const gitInsidePre = await runGitCommand(['rev-parse', '--is-inside-work-tree'], 4000);
       if ((!gitInsidePre.ok || gitInsidePre.stdout !== 'true') && savedGitConfig?.repoUrl) {
@@ -5548,7 +6159,7 @@ app.post('/api/debian/restart-service', requireAnyPermission(['debian_view']), a
       });
     }
 
-    console.log(`[HarmoniaBell] Zlecono restart usługi ${unitName} przez ${req.auth?.user.username || 'admin'}`);
+    console.log(`[ZSMEBellController] Zlecono restart usługi ${unitName} przez ${req.auth?.user.username || 'admin'}`);
     res.json({
       success: true,
       unitName,
@@ -5594,7 +6205,7 @@ app.post('/api/debian/reboot-system', requireAnyPermission(['debian_view']), asy
       });
     }
 
-    console.log(`[HarmoniaBell] Zlecono REBOOT systemu Debian 13 przez ${req.auth?.user.username || 'admin'}`);
+    console.log(`[ZSMEBellController] Zlecono REBOOT systemu Debian 13 przez ${req.auth?.user.username || 'admin'}`);
     res.json({
       success: true,
       message: 'Zaplanowano ponowne uruchomienie serwera Debian 13 za 2 sekundy...',
@@ -5965,7 +6576,7 @@ app.post('/api/terminal/unlock', requireAnyPermission(['terminal_access']), (req
       error:
         shadow.shadowReason === 'no_shadow_file'
           ? 'Plik /etc/shadow nie istnieje w tym środowisku.'
-          : 'Brak dostępu do /etc/shadow. Uruchom usługę HarmoniaBell jako użytkownik root.',
+          : 'Brak dostępu do /etc/shadow. Uruchom usługę ZSMEBellController jako użytkownik root.',
     });
   }
   if (!shadow.rootHasPassword || !shadow.hash) {
@@ -5981,7 +6592,7 @@ app.post('/api/terminal/unlock', requireAnyPermission(['terminal_access']), (req
     const nextFailures = (tracker?.failures || 0) + 1;
     const lockedUntil = nextFailures >= TERMINAL_UNLOCK_MAX_FAILURES ? now + TERMINAL_UNLOCK_LOCKOUT_MS : 0;
     terminalUnlockFailures.set(attemptKey, { failures: nextFailures, lockedUntil });
-    console.warn(`[HarmoniaBell] Nieudana próba odblokowania terminala root przez użytkownika: ${ctx.user.username}`);
+    console.warn(`[ZSMEBellController] Nieudana próba odblokowania terminala root przez użytkownika: ${ctx.user.username}`);
     return res.status(403).json({
       success: false,
       error:
@@ -5995,7 +6606,7 @@ app.post('/api/terminal/unlock', requireAnyPermission(['terminal_access']), (req
   const sid = `term_${crypto.randomBytes(12).toString('hex')}`;
   const sess = getOrCreateTerminalSession(sid, ctx.user.id);
   const { token, expiresAt } = createTerminalToken(ctx, sid);
-  console.log(`[HarmoniaBell] Odblokowano Terminal Root (sesja WWW: ${ctx.user.username})`);
+  console.log(`[ZSMEBellController] Odblokowano Terminal Root (sesja WWW: ${ctx.user.username})`);
 
   res.json({
     success: true,
@@ -6523,7 +7134,7 @@ async function startServer() {
 
   if (!useProdDist) {
     if (isProduction) {
-      console.warn('[HarmoniaBell] Brak zbudowanego pliku dist/index.html — uruchamiam tymczasowo tryb Vite. Wykonaj: npm run build');
+      console.warn('[ZSMEBellController] Brak zbudowanego pliku dist/index.html — uruchamiam tymczasowo tryb Vite. Wykonaj: npm run build');
     }
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -6539,7 +7150,7 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[HarmoniaBell] Serwer WWW i dzwonków aktywny na http://0.0.0.0:${PORT}`);
+    console.log(`[ZSMEBellController] Serwer WWW i dzwonków aktywny na http://0.0.0.0:${PORT}`);
   });
 }
 

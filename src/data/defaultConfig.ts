@@ -1,4 +1,4 @@
-import { AppConfig, BellRandomizerConfig, RadioStation, ScheduleProfile, SchoolHoliday, TvDisplayConfig } from '../types/bell';
+import { AppConfig, BellRandomizerConfig, RadioStation, ScheduleProfile, SchoolHoliday, TvDisplayConfig, TvSlideshowConfig } from '../types/bell';
 
 export const DEFAULT_REMOTE_BELLS_URL = 'https://sekretariat.zsme.pl/bells_baza/';
 
@@ -27,11 +27,25 @@ export const DEFAULT_TV_DISPLAY_CONFIG: TvDisplayConfig = {
   announcementText: '',
   showHeader: true,
   showDate: true,
+  dateFormat: 'full',
   showClockSeconds: true,
   showProgressBar: true,
   showNextBellBlock: true,
   showRadioBlock: true,
   showScheduleStrip: true,
+  slideBarPosition: 'bottom',
+  slideBarScale: 'normal',
+  slideBarShowSchoolName: true,
+  slideBarShowDate: true,
+  slideBarShowClock: true,
+  slideBarShowBellStatus: true,
+  slideBarShowWeather: true,
+  slideBarCustomText: '',
+  weatherEnabled: false,
+  weatherCity: 'Warszawa',
+  weatherLatitude: 52.2298,
+  weatherLongitude: 21.0118,
+  weatherShowWind: true,
   backgroundColor: '#020617',
   panelColor: '#0f172a',
   textColor: '#f1f5f9',
@@ -39,6 +53,18 @@ export const DEFAULT_TV_DISPLAY_CONFIG: TvDisplayConfig = {
   accentColor: '#fbbf24',
   lessonColor: '#f59e0b',
   breakColor: '#10b981',
+};
+
+export const DEFAULT_TV_SLIDESHOW_CONFIG: TvSlideshowConfig = {
+  enabled: true,
+  displayMode: 'interleaved',
+  bellsDurationSeconds: 15,
+  showDuring: 'always',
+  showClockBarOnSlides: true,
+  showSlideProgress: true,
+  transition: 'fade',
+  pinnedSlideId: null,
+  slides: [],
 };
 
 export const DEFAULT_RADIO_STATIONS: RadioStation[] = [
@@ -364,7 +390,7 @@ export const DEFAULT_HOLIDAYS: SchoolHoliday[] = [
 ];
 
 export const INITIAL_CONFIG: AppConfig = {
-  schoolName: 'HarmoniaBell',
+  schoolName: 'ZSMEBellController',
   schoolSubtitle: 'Zespół Szkół - Radiowęzeł Szkolny (Debian 13)',
   activeProfileId: 'standard_45min',
   schedules: [DEFAULT_STANDARD_SCHEDULE, DEFAULT_SHORT_SCHEDULE, DEFAULT_EXAM_SCHEDULE],
@@ -417,6 +443,7 @@ export const INITIAL_CONFIG: AppConfig = {
     },
   ],
   tvDisplay: DEFAULT_TV_DISPLAY_CONFIG,
+  tvSlideshow: DEFAULT_TV_SLIDESHOW_CONFIG,
   remoteBellsUrl: DEFAULT_REMOTE_BELLS_URL,
   bellRandomizer: DEFAULT_BELL_RANDOMIZER_CONFIG,
 };

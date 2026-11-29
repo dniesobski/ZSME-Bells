@@ -591,7 +591,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
               </div>
               <p className="text-amber-200/90 leading-relaxed">
                 {termStatus?.shadowReason === 'unreadable'
-                  ? 'Aby weryfikować hasło root z /etc/shadow i wykonywać polecenia jako root, usługa systemd HarmoniaBell musi być uruchomiona jako użytkownik root.'
+                  ? 'Aby weryfikować hasło root z /etc/shadow i wykonywać polecenia jako root, usługa systemd ZSMEBellController musi być uruchomiona jako użytkownik root.'
                   : 'W pliku /etc/shadow konto root jest oznaczone jako zablokowane (* lub !). Aby odblokować logowanie hasłem root przez stronę WWW, ustaw hasło root w konsoli serwera:'}
               </p>
               {termStatus?.shadowReason !== 'unreadable' && (
@@ -733,7 +733,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
       >
         {entries.length === 0 ? (
           <div className="text-slate-500 space-y-1">
-            <div>HarmoniaBell Debian 13 Root Shell — sesja zweryfikowana przez /etc/shadow.</div>
+            <div>ZSMEBellController Debian 13 Root Shell — sesja zweryfikowana przez /etc/shadow.</div>
             <div>Wpisz polecenie poniżej (Tab = autouzupełnianie, strzałki ↑/↓ = historia, Ctrl+L = wyczyść, Ctrl+C = przerwij).</div>
           </div>
         ) : (

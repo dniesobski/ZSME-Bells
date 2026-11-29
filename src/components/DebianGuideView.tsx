@@ -287,7 +287,7 @@ export const DebianGuideView: React.FC<DebianGuideViewProps> = ({ config, onImpo
   const handleExportBackup = () => {
     const jsonStr = JSON.stringify(config, null, 2);
     handleDownloadFile(
-      `harmoniabell_config_backup_${new Date().toISOString().split('T')[0]}.json`,
+      `zsmebellcontroller_config_backup_${new Date().toISOString().split('T')[0]}.json`,
       jsonStr,
       'application/json'
     );
@@ -330,7 +330,7 @@ npm run build
 npm start`;
 
   const systemdServiceContent = `[Unit]
-Description=HarmoniaBell - System Bezstresowych Dzwonkow Szkolnych
+Description=ZSMEBellController - System Bezstresowych Dzwonkow Szkolnych
 After=network.target sound.target pulseaudio.service
 Wants=sound.target
 
@@ -351,7 +351,7 @@ WantedBy=multi-user.target`;
 
   const bashScriptContent = `#!/usr/bin/env bash
 # ==============================================================================
-# HarmoniaBell - Skrypt automatycznej instalacji na Debian 13 (Trixie)
+# ZSMEBellController - Skrypt automatycznej instalacji na Debian 13 (Trixie)
 # ==============================================================================
 set -e
 
@@ -384,7 +384,7 @@ systemctl daemon-reload
 systemctl enable harmonia-bell.service
 systemctl restart harmonia-bell.service
 
-echo "=== [5/5] Sukces! HarmoniaBell uruchomiony! ==="
+echo "=== [5/5] Sukces! ZSMEBellController uruchomiony! ==="
 IP=$(hostname -I | awk '{print $1}')
 echo "Dostęp do panelu WWW w Twojej sieci szkolnej:"
 echo "http://$IP:3000"
@@ -475,7 +475,7 @@ echo "Status: systemctl status harmonia-bell"
         {confirmPowerAction === 'service' && (
           <div className="p-3.5 rounded-lg bg-sky-950/40 border border-sky-700/70 flex flex-wrap items-center justify-between gap-3 text-xs">
             <span className="text-sky-100">
-              Czy na pewno chcesz zrestartować usługę HarmoniaBell? Połączenie z panelem zostanie przerwane na kilka sekund.
+              Czy na pewno chcesz zrestartować usługę ZSMEBellController? Połączenie z panelem zostanie przerwane na kilka sekund.
             </span>
             <div className="flex items-center gap-2 shrink-0">
               <button
@@ -746,7 +746,7 @@ echo "Status: systemctl status harmonia-bell"
               <div className="flex items-center justify-between">
                 <span className="font-bold text-slate-200 flex items-center gap-1.5">
                   <GitBranch className="w-4 h-4 text-amber-400" />
-                  <span>Aplikacja HarmoniaBell</span>
+                  <span>Aplikacja ZSMEBellController</span>
                 </span>
                 {updateCheck.git.updateAvailable ? (
                   <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-950/70 border border-amber-700 text-amber-300 tabular-nums">

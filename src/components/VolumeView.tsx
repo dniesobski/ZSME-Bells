@@ -16,10 +16,27 @@ import {
   Eye,
   Type,
   LayoutGrid,
+  CloudSun,
+  Search,
+  MapPin,
+  PanelBottom,
+  Calendar,
+  Loader2,
 } from 'lucide-react';
-import { AppConfig, DetectedSerialPort, SystemStatus, TvDisplayConfig, VolumeRule } from '../types/bell';
-import { DEFAULT_TV_DISPLAY_CONFIG } from '../data/defaultConfig';
+import {
+  AppConfig,
+  DetectedSerialPort,
+  SystemStatus,
+  TvDateFormat,
+  TvDisplayConfig,
+  TvSlideBarPosition,
+  TvSlideBarScale,
+  TvWeatherData,
+  VolumeRule,
+} from '../types/bell';
+import { DEFAULT_TV_DISPLAY_CONFIG, DEFAULT_TV_SLIDESHOW_CONFIG } from '../data/defaultConfig';
 import { apiFetch } from '../utils/apiClient';
+import { formatTvDate, TvWeatherIcon } from '../utils/tvFormatters';
 
 interface TvColorPreset {
   id: string;
@@ -146,6 +163,7 @@ interface VolumeViewProps {
     action: 'on' | 'off' | 'auto',
     options?: { devicePath?: string; appendNewline?: boolean }
   ) => Promise<void>;
+  onOpenTvShowTab?: () => void;
 }
 
 export const VolumeView: React.FC<VolumeViewProps> = ({
@@ -154,6 +172,7 @@ export const VolumeView: React.FC<VolumeViewProps> = ({
   onSaveConfig,
   onTestSpeaker,
   onControlAmplifier,
+  onOpenTvShowTab,
 }) => {
   const [masterVolume, setMasterVolume] = useState<number>(config.masterVolume);
   const [volumeRules, setVolumeRules] = useState<VolumeRule[]>(config.volumeSchedule);
@@ -175,6 +194,19 @@ export const VolumeView: React.FC<VolumeViewProps> = ({
     ...DEFAULT_TV_DISPLAY_CONFIG,
     ...(config.tvDisplay || {}),
   }));
+  const [showSlideClockBar, setShowSlideClockBar] = useState<boolean>(
+    config.tvSlideshow?.showClockBarOnSlides ?? DEFAULT_TV_SLIDESHOW_CONFIG.showClockBarOnSlides
+  );
+  const [weatherQuery, setWeatherQuery] = useState<string>(
+    config.tvDisplay?.weatherCity || DEFAULT_TV_DISPLAY_CONFIG.weatherCity || 'Warszawa'
+  );
+  const [weatherSearchResults, setWeatherSearchResults] = useState<
+    { name: string; admin1?: string; country?: string; latitude: number; longitude: number }[]
+  >([]);
+  const [isSearchingWeather, setIsSearchingWeather] = useState(false);
+  const [weatherSearchError, setWeatherSearchError] = useState<string | null>(null);
+  const [weatherPreview, setWeatherPreview] = useState<TvWeatherData | null>(null);
+
   const [isTestingAmp, setIsTestingAmp] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
@@ -220,7 +252,95 @@ export const VolumeView: React.FC<VolumeViewProps> = ({
       ...DEFAULT_TV_DISPLAY_CONFIG,
       ...(config.tvDisplay || {}),
     });
-  }, [config.tvDisplay]);
+    setShowSlideClockBar(
+      config.tvSlideshow?.showClockBarOnSlides ?? DEFAULT_TV_SLIDESHOW_CONFIG.showClockBarOnSlides
+    );
+    if (config.tvDisplay?.weatherCity) {
+      setWeatherQuery(config.tvDisplay.weatherCity);
+    }
+  }, [config.tvDisplay, config.tvSlideshow?.showClockBarOnSlides]);
+
+  const fetchWeatherPreview = useCallback(async (city: string, lat: number, lon: number) => {
+    try {
+      const res = await apiFetch(
+        `/api/tv-weather/preview?city=${encodeURIComponent(city)}&lat=${encodeURIComponent(
+          lat
+        )}&lon=${encodeURIComponent(lon)}`
+      );
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data?.weather) {
+        setWeatherPreview(data.weather);
+      }
+    } catch {
+      // ignore preview fetch error
+    }
+  }, []);
+
+  useEffect(() => {
+    if (
+      tvDisplay.weatherEnabled &&
+      typeof tvDisplay.weatherLatitude === 'number' &&
+      typeof tvDisplay.weatherLongitude === 'number'
+    ) {
+      void fetchWeatherPreview(
+        tvDisplay.weatherCity || 'Warszawa',
+        tvDisplay.weatherLatitude,
+        tvDisplay.weatherLongitude
+      );
+    }
+  }, [
+    tvDisplay.weatherEnabled,
+    tvDisplay.weatherCity,
+    tvDisplay.weatherLatitude,
+    tvDisplay.weatherLongitude,
+    fetchWeatherPreview,
+  ]);
+
+  const handleSearchWeatherCity = async () => {
+    const q = weatherQuery.trim();
+    setWeatherSearchError(null);
+    if (q.length < 2) {
+      setWeatherSearchError('Wpisz co najmniej 2 znaki nazwy miejscowości.');
+      return;
+    }
+    setIsSearchingWeather(true);
+    try {
+      const res = await apiFetch(`/api/tv-weather/search?q=${encodeURIComponent(q)}`);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setWeatherSearchError(data.error || 'Błąd wyszukiwania miejscowości.');
+        setWeatherSearchResults([]);
+        return;
+      }
+      const list = Array.isArray(data.results) ? data.results : [];
+      setWeatherSearchResults(list);
+      if (list.length === 0) {
+        setWeatherSearchError('Nie znaleziono pasującej miejscowości.');
+      }
+    } catch {
+      setWeatherSearchError('Brak połączenia z serwisem pogodowym.');
+    } finally {
+      setIsSearchingWeather(false);
+    }
+  };
+
+  const handleSelectWeatherLocation = (loc: {
+    name: string;
+    latitude: number;
+    longitude: number;
+  }) => {
+    updateTvDisplay({
+      weatherEnabled: true,
+      weatherCity: loc.name,
+      weatherLatitude: loc.latitude,
+      weatherLongitude: loc.longitude,
+    });
+    setWeatherQuery(loc.name);
+    setWeatherSearchResults([]);
+    setWeatherSearchError(null);
+    void fetchWeatherPreview(loc.name, loc.latitude, loc.longitude);
+  };
 
   const updateTvDisplay = (patch: Partial<TvDisplayConfig>) => {
     setTvDisplay((prev) => ({ ...prev, ...patch }));
@@ -232,6 +352,7 @@ export const VolumeView: React.FC<VolumeViewProps> = ({
 
   const resetTvDisplayToDefaults = () => {
     setTvDisplay({ ...DEFAULT_TV_DISPLAY_CONFIG });
+    setShowSlideClockBar(DEFAULT_TV_SLIDESHOW_CONFIG.showClockBarOnSlides);
   };
 
   const handleAddRule = () => {
@@ -299,6 +420,12 @@ export const VolumeView: React.FC<VolumeViewProps> = ({
         amplifierDevicePath: amplifierDevicePath.trim() || '/dev/tty1',
         amplifierAppendNewline,
         tvDisplay: normalizedTvDisplay,
+        tvSlideshow: {
+          ...DEFAULT_TV_SLIDESHOW_CONFIG,
+          ...(config.tvSlideshow || {}),
+          showClockBarOnSlides: showSlideClockBar,
+          slides: Array.isArray(config.tvSlideshow?.slides) ? config.tvSlideshow.slides : [],
+        },
       });
       setSaveSuccess(true);
       setTimeout(() => setSaveSuccess(false), 3000);
@@ -779,6 +906,16 @@ export const VolumeView: React.FC<VolumeViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {onOpenTvShowTab && (
+              <button
+                type="button"
+                onClick={onOpenTvShowTab}
+                className="px-3 py-1.5 text-xs font-medium text-amber-300 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/35 rounded-lg transition-colors cursor-pointer flex items-center gap-1.5"
+              >
+                <Tv className="w-3.5 h-3.5" />
+                <span>Slajdy, PDF i URL (Pokaz TV)</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={resetTvDisplayToDefaults}
@@ -873,12 +1010,41 @@ export const VolumeView: React.FC<VolumeViewProps> = ({
                     </span>
                   </div>
                 </div>
-                {tvDisplay.showDate && (
-                  <div className="text-right text-[11px]" style={{ color: tvDisplay.mutedTextColor }}>
-                    <div className="font-semibold" style={{ color: tvDisplay.textColor }}>
-                      Poniedziałek, 23 listopada
-                    </div>
-                    <div>System dzwonków aktywny</div>
+                {(tvDisplay.showDate || tvDisplay.weatherEnabled) && (
+                  <div className="flex flex-wrap items-center gap-3 text-right text-[11px]" style={{ color: tvDisplay.mutedTextColor }}>
+                    {tvDisplay.weatherEnabled && (
+                      <div
+                        className="px-2.5 py-1 rounded-lg border flex items-center gap-2 text-left"
+                        style={{
+                          backgroundColor: tvDisplay.panelColor,
+                          borderColor: previewHexToRgba(tvDisplay.textColor, 0.14),
+                        }}
+                      >
+                        <TvWeatherIcon
+                          type={weatherPreview?.iconType || 'partly_cloudy'}
+                          className="w-4 h-4 shrink-0"
+                        />
+                        <div className="leading-tight">
+                          <div className="font-mono font-bold" style={{ color: tvDisplay.textColor }}>
+                            {weatherPreview ? `${Math.round(weatherPreview.temperatureC)}°C` : '12°C'}{' '}
+                            <span className="font-sans font-semibold" style={{ color: tvDisplay.accentColor }}>
+                              {tvDisplay.weatherCity || 'Warszawa'}
+                            </span>
+                          </div>
+                          <div className="text-[10px]">
+                            {weatherPreview?.conditionLabel || 'Lekkie zachmurzenie'}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                    {tvDisplay.showDate && (
+                      <div>
+                        <div className="font-semibold capitalize" style={{ color: tvDisplay.textColor }}>
+                          {formatTvDate(new Date(), tvDisplay.dateFormat || 'full')}
+                        </div>
+                        <div>System dzwonków aktywny</div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -1008,6 +1174,71 @@ export const VolumeView: React.FC<VolumeViewProps> = ({
                 </div>
               </div>
             )}
+
+            {/* Compact Slide Bar Mini-Preview */}
+            {showSlideClockBar && (
+              <div className="space-y-1.5 pt-1">
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  Podgląd paska podczas slajdów (
+                  {tvDisplay.slideBarPosition === 'top' ? 'na górze ekranu' : 'na dole ekranu'}):
+                </div>
+                <div
+                  className="rounded-lg border px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                  style={{
+                    backgroundColor: tvDisplay.panelColor,
+                    borderColor: previewHexToRgba(tvDisplay.textColor, 0.14),
+                  }}
+                >
+                <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+                  {tvDisplay.slideBarShowClock !== false && (
+                    <span className="font-mono font-extrabold text-sm tabular-nums" style={{ color: tvDisplay.textColor }}>
+                      {tvDisplay.showClockSeconds ? '10:15:42' : '10:15'}
+                    </span>
+                  )}
+                  {tvDisplay.slideBarShowSchoolName !== false && (
+                    <span className="font-bold truncate max-w-[200px]" style={{ color: tvDisplay.accentColor }}>
+                      {tvDisplay.headerTitle.trim() || config.schoolSubtitle || config.schoolName}
+                    </span>
+                  )}
+                  {tvDisplay.slideBarShowDate !== false && (
+                    <span className="capitalize" style={{ color: tvDisplay.mutedTextColor }}>
+                      {formatTvDate(new Date(), tvDisplay.dateFormat || 'full')}
+                    </span>
+                  )}
+                  {tvDisplay.slideBarShowBellStatus !== false && (
+                    <span style={{ color: tvDisplay.lessonColor }} className="font-bold uppercase">
+                      TRWA LEKCJA · Lekcja 3
+                    </span>
+                  )}
+                  {tvDisplay.slideBarCustomText?.trim() && (
+                    <span
+                      className="px-2 py-0.5 rounded border text-[10px] font-medium"
+                      style={{
+                        backgroundColor: previewHexToRgba(tvDisplay.accentColor, 0.14),
+                        borderColor: previewHexToRgba(tvDisplay.accentColor, 0.4),
+                        color: tvDisplay.textColor,
+                      }}
+                    >
+                      {tvDisplay.slideBarCustomText}
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                  {tvDisplay.weatherEnabled && tvDisplay.slideBarShowWeather !== false && (
+                    <span className="flex items-center gap-1 font-mono font-bold" style={{ color: tvDisplay.textColor }}>
+                      <TvWeatherIcon type={weatherPreview?.iconType || 'partly_cloudy'} className="w-3.5 h-3.5" />
+                      <span>{weatherPreview ? `${Math.round(weatherPreview.temperatureC)}°C` : '12°C'}</span>
+                    </span>
+                  )}
+                  {tvDisplay.slideBarShowBellStatus !== false && (
+                    <span className="font-mono" style={{ color: tvDisplay.breakColor }}>
+                      Dzwonek 10:35 za 19:18
+                    </span>
+                  )}
+                </div>
+              </div>
+              </div>
+            )}
           </div>
         </div>
 
@@ -1115,6 +1346,22 @@ export const VolumeView: React.FC<VolumeViewProps> = ({
                 className="w-full px-3 py-1.5 bg-slate-800 border border-slate-700 rounded text-amber-200 text-xs focus:outline-none focus:border-amber-400 placeholder:text-slate-500"
               />
             </div>
+
+            <div className="pt-2 border-t border-slate-700/60">
+              <label className="block text-slate-300 font-medium mb-1 flex items-center gap-1.5">
+                <Calendar className="w-3.5 h-3.5 text-amber-400" />
+                <span>Format aktualnej daty na ekranie TV i pasku slajdów</span>
+              </label>
+              <select
+                value={tvDisplay.dateFormat || 'full'}
+                onChange={(e) => updateTvDisplay({ dateFormat: e.target.value as TvDateFormat })}
+                className="w-full px-3 py-1.5 bg-slate-800 border border-slate-700 rounded text-slate-100 text-xs focus:outline-none focus:border-amber-400"
+              >
+                <option value="full">Pełna z dniem tygodnia (np. niedziela, 29 listopada 2026)</option>
+                <option value="short">Krótka (np. niedz., 29 lis 2026)</option>
+                <option value="numeric">Cyfrowa (np. 29.11.2026)</option>
+              </select>
+            </div>
           </div>
 
           {/* Blocks Visibility & Colors */}
@@ -1191,6 +1438,220 @@ export const VolumeView: React.FC<VolumeViewProps> = ({
                 })}
               </div>
             </div>
+          </div>
+        </div>
+
+        {/* Compact Slide Bar & Weather Configuration Row */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 text-xs">
+          {/* Compact Bar During Slideships (7 cols) */}
+          <div className="lg:col-span-7 min-w-0 p-4 rounded-lg bg-slate-900/70 border border-slate-700/60 space-y-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-700/60">
+              <div className="flex items-center gap-2">
+                <PanelBottom className="w-4 h-4 text-amber-400" />
+                <h4 className="font-bold text-slate-200 uppercase tracking-wider text-[11px]">
+                  Kompaktowy Pasek Dzwonków Podczas Slajdów
+                </h4>
+              </div>
+              <label className="flex items-center gap-2 text-slate-200 font-semibold cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={showSlideClockBar}
+                  onChange={(e) => setShowSlideClockBar(e.target.checked)}
+                  className="w-4 h-4 rounded bg-slate-900 border-slate-700 text-amber-500 focus:ring-0 cursor-pointer"
+                />
+                <span>Pokazuj pasek przy slajdach</span>
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-slate-300 font-medium mb-1">Położenie paska na ekranie</label>
+                <select
+                  value={tvDisplay.slideBarPosition || 'bottom'}
+                  onChange={(e) =>
+                    updateTvDisplay({ slideBarPosition: e.target.value as TvSlideBarPosition })
+                  }
+                  className="w-full px-3 py-1.5 bg-slate-800 border border-slate-700 rounded text-slate-100 text-xs focus:outline-none focus:border-amber-400"
+                >
+                  <option value="bottom">Na dole ekranu (pod slajdem)</option>
+                  <option value="top">Na górze ekranu (nad slajdem)</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-slate-300 font-medium mb-1">Rozmiar i czytelność paska</label>
+                <select
+                  value={tvDisplay.slideBarScale || 'normal'}
+                  onChange={(e) =>
+                    updateTvDisplay({ slideBarScale: e.target.value as TvSlideBarScale })
+                  }
+                  className="w-full px-3 py-1.5 bg-slate-800 border border-slate-700 rounded text-slate-100 text-xs focus:outline-none focus:border-amber-400"
+                >
+                  <option value="compact">Kompaktowy (więcej miejsca na slajd)</option>
+                  <option value="normal">Standardowy (zalecany)</option>
+                  <option value="large">Powiększony (czytelny z dużego korytarza)</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-slate-300 font-medium mb-1">
+                Dodatkowy własny tekst na kompaktowym pasku podczas slajdów
+              </label>
+              <input
+                type="text"
+                maxLength={180}
+                value={tvDisplay.slideBarCustomText || ''}
+                onChange={(e) => updateTvDisplay({ slideBarCustomText: e.target.value })}
+                placeholder="np. Dzień Otwarty w sobotę 10:00 · Zapraszamy do biblioteki"
+                className="w-full px-3 py-1.5 bg-slate-800 border border-slate-700 rounded text-amber-200 text-xs focus:outline-none focus:border-amber-400 placeholder:text-slate-500"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-0.5">
+              {(
+                [
+                  { key: 'slideBarShowClock', label: 'Aktualna godzina' },
+                  { key: 'slideBarShowDate', label: 'Aktualna data' },
+                  { key: 'slideBarShowSchoolName', label: 'Nazwa szkoły (z nagłówka)' },
+                  { key: 'slideBarShowBellStatus', label: 'Status lekcji i najbliższy dzwonek' },
+                  { key: 'slideBarShowWeather', label: 'Pogoda (jeśli włączona)' },
+                ] as const
+              ).map((item) => (
+                <label
+                  key={item.key}
+                  className="flex items-center gap-2 p-2 rounded-md bg-slate-950/60 border border-slate-800 hover:border-slate-700 cursor-pointer"
+                >
+                  <input
+                    type="checkbox"
+                    checked={tvDisplay[item.key] !== false}
+                    onChange={(e) => updateTvDisplay({ [item.key]: e.target.checked })}
+                    className="w-4 h-4 rounded bg-slate-900 border-slate-700 text-amber-500 focus:ring-0 cursor-pointer shrink-0"
+                  />
+                  <span className="text-slate-200 font-medium">{item.label}</span>
+                </label>
+              ))}
+            </div>
+          </div>
+
+          {/* Live Weather Settings (5 cols) */}
+          <div className="lg:col-span-5 min-w-0 p-4 rounded-lg bg-slate-900/70 border border-slate-700/60 space-y-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-700/60">
+              <div className="flex items-center gap-2">
+                <CloudSun className="w-4 h-4 text-amber-400" />
+                <h4 className="font-bold text-slate-200 uppercase tracking-wider text-[11px]">
+                  Pogoda na Ekranie TV (Open-Meteo)
+                </h4>
+              </div>
+              <label className="flex items-center gap-2 text-slate-200 font-semibold cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(tvDisplay.weatherEnabled)}
+                  onChange={(e) => updateTvDisplay({ weatherEnabled: e.target.checked })}
+                  className="w-4 h-4 rounded bg-slate-900 border-slate-700 text-amber-500 focus:ring-0 cursor-pointer"
+                />
+                <span>Włącz pogodę</span>
+              </label>
+            </div>
+
+            <div className="space-y-2">
+              <label className="block text-slate-300 font-medium">
+                Miejscowość (szkoła)
+              </label>
+              <div className="flex items-center gap-2">
+                <div className="relative flex-1 min-w-0">
+                  <MapPin className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
+                  <input
+                    type="text"
+                    maxLength={80}
+                    value={weatherQuery}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setWeatherQuery(val);
+                      updateTvDisplay({
+                        weatherCity: val,
+                        weatherLatitude: null,
+                        weatherLongitude: null,
+                      });
+                    }}
+                    placeholder="np. Żywiec, Warszawa, Kraków"
+                    className="w-full pl-8 pr-3 py-1.5 bg-slate-800 border border-slate-700 rounded text-slate-100 text-xs focus:outline-none focus:border-amber-400"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleSearchWeatherCity()}
+                  disabled={isSearchingWeather}
+                  className="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 font-medium flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
+                >
+                  {isSearchingWeather ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
+                  ) : (
+                    <Search className="w-3.5 h-3.5 text-amber-400" />
+                  )}
+                  <span>Szukaj</span>
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-400">
+                Wpisz miejscowość i kliknij Szukaj, aby wybrać dokładną lokalizację (bezpłatnie, bez klucza API).
+              </p>
+            </div>
+
+            {weatherSearchError && (
+              <div className="p-2 rounded bg-rose-950/50 border border-rose-800/70 text-[11px] text-rose-200">
+                {weatherSearchError}
+              </div>
+            )}
+
+            {weatherSearchResults.length > 0 && (
+              <div className="space-y-1 max-h-36 overflow-y-auto pr-1">
+                {weatherSearchResults.map((loc, idx) => (
+                  <button
+                    key={`${loc.name}_${loc.latitude}_${loc.longitude}_${idx}`}
+                    type="button"
+                    onClick={() => handleSelectWeatherLocation(loc)}
+                    className="w-full text-left px-2.5 py-1.5 rounded bg-slate-950/80 hover:bg-slate-800 border border-slate-700/80 text-[11px] text-slate-200 flex items-center justify-between gap-2 cursor-pointer"
+                  >
+                    <span className="truncate">
+                      <strong className="text-white">{loc.name}</strong>
+                      {loc.admin1 ? `, ${loc.admin1}` : ''}
+                      {loc.country ? ` (${loc.country})` : ''}
+                    </span>
+                    <span className="font-mono text-[10px] text-amber-300 shrink-0">Wybierz</span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {tvDisplay.weatherEnabled && weatherPreview && (
+              <div className="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <TvWeatherIcon type={weatherPreview.iconType} className="w-6 h-6 shrink-0" />
+                  <div>
+                    <div className="text-xs font-bold text-white">
+                      {weatherPreview.city}: {Math.round(weatherPreview.temperatureC)}°C
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      {weatherPreview.conditionLabel}
+                      {typeof weatherPreview.windSpeedKmh === 'number'
+                        ? ` · wiatr ${weatherPreview.windSpeedKmh} km/h`
+                        : ''}
+                    </div>
+                  </div>
+                </div>
+                <span className="text-[10px] text-emerald-400 font-semibold">Aktualna</span>
+              </div>
+            )}
+
+            <label className="flex items-center gap-2 text-slate-300 cursor-pointer pt-0.5">
+              <input
+                type="checkbox"
+                checked={tvDisplay.weatherShowWind !== false}
+                onChange={(e) => updateTvDisplay({ weatherShowWind: e.target.checked })}
+                className="w-4 h-4 rounded bg-slate-900 border-slate-700 text-amber-500 focus:ring-0 cursor-pointer"
+              />
+              <span>Pokazuj prędkość wiatru na głównym ekranie TV</span>
+            </label>
           </div>
         </div>
       </div>

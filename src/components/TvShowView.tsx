@@ -1,0 +1,2053 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Tv,
+  Image as ImageIcon,
+  FileText,
+  Globe,
+  Megaphone,
+  Upload,
+  Plus,
+  Trash2,
+  ArrowUp,
+  ArrowDown,
+  Pin,
+  PinOff,
+  Eye,
+  Edit3,
+  Check,
+  X,
+  Save,
+  ExternalLink,
+  Copy,
+  Clock,
+  Calendar,
+  Sparkles,
+  AlertTriangle,
+  ChevronLeft,
+  ChevronRight,
+  MonitorPlay,
+  Loader2,
+  Bell,
+  ListOrdered,
+} from 'lucide-react';
+import {
+  AppConfig,
+  SystemStatus,
+  TvAnnouncementTheme,
+  TvDisplayMode,
+  TvShowDuring,
+  TvSlideFitMode,
+  TvSlideItem,
+  TvSlideshowConfig,
+} from '../types/bell';
+import { DEFAULT_TV_SLIDESHOW_CONFIG } from '../data/defaultConfig';
+import { apiFetch } from '../utils/apiClient';
+import { getPdfPageCountFromBuffer } from '../utils/pdfTools';
+import {
+  buildTvPlaylist,
+  detectEmbeddableUrlSuggestion,
+  formatDurationSeconds,
+  formatLocalDateTimeInput,
+  getSlideScheduleStatus,
+  getSlideTotalDuration,
+  isSafeHttpUrl,
+  SlideScheduleStatus,
+} from '../utils/tvSlideshow';
+import { PdfSlideCanvas } from './PdfSlideCanvas';
+
+interface TvShowViewProps {
+  config: AppConfig;
+  status: SystemStatus | null;
+  onSaveConfig: (updatedConfig: AppConfig) => Promise<void>;
+  onOpenTvMode: () => void;
+}
+
+type CreatorKind = 'file' | 'url' | 'announcement';
+type FilterMode = 'all' | SlideScheduleStatus;
+
+const ANNOUNCEMENT_THEMES: { id: TvAnnouncementTheme; label: string; bg: string; border: string; accent: string }[] = [
+  { id: 'amber', label: 'Bursztynowy (Szkolny)', bg: 'bg-amber-950/80', border: 'border-amber-500/60', accent: 'text-amber-300' },
+  { id: 'emerald', label: 'Szmaragdowy (Sukces)', bg: 'bg-emerald-950/80', border: 'border-emerald-500/60', accent: 'text-emerald-300' },
+  { id: 'sky', label: 'Błękitny (Informacyjny)', bg: 'bg-sky-950/80', border: 'border-sky-500/60', accent: 'text-sky-300' },
+  { id: 'rose', label: 'Karmazynowy (Pilne)', bg: 'bg-rose-950/80', border: 'border-rose-500/60', accent: 'text-rose-300' },
+  { id: 'slate', label: 'Grafitowy (Neutralny)', bg: 'bg-slate-900', border: 'border-slate-600', accent: 'text-slate-200' },
+];
+
+interface NumericDurationInputProps {
+  value: number;
+  min: number;
+  max: number;
+  fallback: number;
+  disabled?: boolean;
+  required?: boolean;
+  className?: string;
+  onChangeValue: (val: number) => void;
+}
+
+const NumericDurationInput: React.FC<NumericDurationInputProps> = ({
+  value,
+  min,
+  max,
+  fallback,
+  disabled,
+  required,
+  className,
+  onChangeValue,
+}) => {
+  const [rawText, setRawText] = useState<string>(() => String(value));
+  const [focused, setFocused] = useState(false);
+
+  useEffect(() => {
+    if (!focused) {
+      setRawText(String(value));
+    }
+  }, [value, focused]);
+
+  const commitValue = (text: string) => {
+    const trimmed = text.trim();
+    const parsed = Number(trimmed);
+    const clamped =
+      trimmed === '' || !Number.isFinite(parsed)
+        ? Math.min(max, Math.max(min, fallback))
+        : Math.min(max, Math.max(min, Math.round(parsed)));
+    setRawText(String(clamped));
+    if (clamped !== value) {
+      onChangeValue(clamped);
+    }
+  };
+
+  return (
+    <input
+      type="number"
+      min={min}
+      max={max}
+      required={required}
+      disabled={disabled}
+      value={rawText}
+      onFocus={() => setFocused(true)}
+      onChange={(e) => {
+        const nextText = e.target.value;
+        setRawText(nextText);
+        if (nextText.trim() !== '') {
+          const parsed = Number(nextText);
+          if (Number.isFinite(parsed) && parsed >= min) {
+            onChangeValue(Math.min(max, Math.round(parsed)));
+          }
+        }
+      }}
+      onBlur={(e) => {
+        setFocused(false);
+        commitValue(e.target.value);
+      }}
+      className={className}
+    />
+  );
+};
+
+export const TvShowView: React.FC<TvShowViewProps> = ({
+  config,
+  status,
+  onSaveConfig,
+  onOpenTvMode,
+}) => {
+  const [slideshow, setSlideshow] = useState<TvSlideshowConfig>(() => ({
+    ...DEFAULT_TV_SLIDESHOW_CONFIG,
+    ...(config.tvSlideshow || {}),
+    slides: Array.isArray(config.tvSlideshow?.slides) ? config.tvSlideshow.slides : [],
+  }));
+
+  useEffect(() => {
+    setSlideshow({
+      ...DEFAULT_TV_SLIDESHOW_CONFIG,
+      ...(config.tvSlideshow || {}),
+      slides: Array.isArray(config.tvSlideshow?.slides) ? config.tvSlideshow.slides : [],
+    });
+  }, [config.tvSlideshow]);
+
+  const [isSaving, setIsSaving] = useState(false);
+  const [hasUnsavedSettings, setHasUnsavedSettings] = useState(false);
+  const [filterMode, setFilterMode] = useState<FilterMode>('all');
+  const [nowTick, setNowTick] = useState(() => new Date());
+
+  // Creator Form State
+  const [creatorKind, setCreatorKind] = useState<CreatorKind>('file');
+  const [slideTitle, setSlideTitle] = useState('');
+  const [slideDuration, setSlideDuration] = useState<number>(10);
+  const [slideFitMode, setSlideFitMode] = useState<TvSlideFitMode>('contain');
+  const [publishStart, setPublishStart] = useState('');
+  const [publishEnd, setPublishEnd] = useState('');
+  const [formError, setFormError] = useState<string | null>(null);
+
+  // File Upload State
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [detectedPdfPages, setDetectedPdfPages] = useState<number>(1);
+  const [isAnalyzingFile, setIsAnalyzingFile] = useState(false);
+  const [isUploading, setIsUploading] = useState(false);
+
+  // URL Slide State
+  const [urlInput, setUrlInput] = useState('');
+  const [showUrlTestFrame, setShowUrlTestFrame] = useState(false);
+
+  // Announcement Slide State
+  const [textTitleInput, setTextTitleInput] = useState('');
+  const [textBodyInput, setTextBodyInput] = useState('');
+  const [textThemeInput, setTextThemeInput] = useState<TvAnnouncementTheme>('amber');
+
+  // Inline Edit Modal State
+  const [editingSlide, setEditingSlide] = useState<TvSlideItem | null>(null);
+
+  // Live Preview Modal State
+  const [previewSlide, setPreviewSlide] = useState<TvSlideItem | null>(null);
+  const [previewPdfPage, setPreviewPdfPage] = useState<number>(1);
+
+  // Inline Delete Confirmation State
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  // Playlist Preview Expansion State (for very large multi-page PDFs)
+  const [showAllPreviewItems, setShowAllPreviewItems] = useState(false);
+
+  // Refresh live schedule status every 15s
+  useEffect(() => {
+    const t = setInterval(() => setNowTick(new Date()), 15000);
+    return () => clearInterval(t);
+  }, []);
+
+  const persistSlideshow = async (next: TvSlideshowConfig) => {
+    setSlideshow(next);
+    setIsSaving(true);
+    try {
+      await onSaveConfig({
+        ...config,
+        tvSlideshow: {
+          ...next,
+          updatedAt: new Date().toISOString(),
+        },
+      });
+      setHasUnsavedSettings(false);
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const updateSettings = (patch: Partial<TvSlideshowConfig>) => {
+    setSlideshow((prev) => ({ ...prev, ...patch }));
+    setHasUnsavedSettings(true);
+  };
+
+  const handleSaveSettingsOnly = async () => {
+    await persistSlideshow(slideshow);
+  };
+
+  const handleOpenTvWithAutoSave = async () => {
+    if (hasUnsavedSettings) {
+      await persistSlideshow(slideshow);
+    }
+    onOpenTvMode();
+  };
+
+  const handleFileSelected = async (file: File | null) => {
+    setFormError(null);
+    setSelectedFile(file);
+    setDetectedPdfPages(1);
+    if (!file) return;
+
+    if (!slideTitle.trim()) {
+      const cleanName = file.name.replace(/\.[^.]+$/, '');
+      setSlideTitle(cleanName);
+    }
+
+    const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+    if (isPdf) {
+      setIsAnalyzingFile(true);
+      try {
+        const buffer = await file.arrayBuffer();
+        const pages = await getPdfPageCountFromBuffer(buffer);
+        setDetectedPdfPages(pages);
+      } catch {
+        setDetectedPdfPages(1);
+        setFormError('Nie udało się automatycznie odczytać liczby stron PDF — ustawiono domyślnie 1 stronę (możesz ją zmienić ręcznie).');
+      } finally {
+        setIsAnalyzingFile(false);
+      }
+    }
+  };
+
+  const applyQuickEndPreset = (hoursToAdd: number) => {
+    const base = publishStart ? new Date(publishStart) : new Date();
+    const validBase = Number.isNaN(base.getTime()) ? new Date() : base;
+    if (!publishStart) {
+      setPublishStart(formatLocalDateTimeInput(validBase));
+    }
+    const end = new Date(validBase.getTime() + hoursToAdd * 3600 * 1000);
+    setPublishEnd(formatLocalDateTimeInput(end));
+  };
+
+  const validateDatesRange = (start: string, end: string): string | null => {
+    if (start && end && end <= start) {
+      return 'Data i godzina zakończenia publikacji musi być późniejsza niż data rozpoczęcia.';
+    }
+    return null;
+  };
+
+  const handleAddSlide = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFormError(null);
+
+    const dateErr = validateDatesRange(publishStart, publishEnd);
+    if (dateErr) {
+      setFormError(dateErr);
+      return;
+    }
+
+    const safeDuration = Math.min(3600, Math.max(2, Math.round(Number(slideDuration) || 10)));
+
+    if (creatorKind === 'file') {
+      if (!selectedFile) {
+        setFormError('Wybierz plik graficzny (JPG, PNG, WEBP, GIF) lub dokument PDF.');
+        return;
+      }
+      if (selectedFile.size > 35 * 1024 * 1024) {
+        setFormError('Plik jest zbyt duży (maksymalnie 35 MB).');
+        return;
+      }
+
+      setIsUploading(true);
+      try {
+        const base64Data = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = () => reject(new Error('Nie udało się odczytać pliku.'));
+          reader.readAsDataURL(selectedFile);
+        });
+
+        const res = await apiFetch('/api/tv-show/upload', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            base64Data,
+            filename: selectedFile.name,
+            pageCount: detectedPdfPages,
+          }),
+        });
+
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.success) {
+          throw new Error(data.error || 'Błąd przesyłania pliku na serwer.');
+        }
+
+        const newSlide: TvSlideItem = {
+          id: `slide_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          title: slideTitle.trim() || selectedFile.name,
+          type: data.type,
+          enabled: true,
+          durationSeconds: safeDuration,
+          publishStart: publishStart || null,
+          publishEnd: publishEnd || null,
+          mediaFilename: data.filename,
+          mediaUrl: data.mediaUrl,
+          fitMode: slideFitMode,
+          ...(data.type === 'pdf' ? { pageCount: data.pageCount || detectedPdfPages } : {}),
+          createdAt: new Date().toISOString(),
+        };
+
+        await persistSlideshow({
+          ...slideshow,
+          slides: [...slideshow.slides, newSlide],
+        });
+
+        // Reset file inputs
+        setSelectedFile(null);
+        setDetectedPdfPages(1);
+        setSlideTitle('');
+        setPublishStart('');
+        setPublishEnd('');
+        if (fileInputRef.current) fileInputRef.current.value = '';
+      } catch (err: any) {
+        setFormError(err?.message || 'Błąd przesyłania pliku.');
+      } finally {
+        setIsUploading(false);
+      }
+      return;
+    }
+
+    if (creatorKind === 'url') {
+      const trimmedUrl = urlInput.trim();
+      if (!isSafeHttpUrl(trimmedUrl)) {
+        setFormError('Podaj poprawny adres URL zaczynający się od http:// lub https://');
+        return;
+      }
+
+      const newSlide: TvSlideItem = {
+        id: `slide_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        title: slideTitle.trim() || new URL(trimmedUrl).hostname,
+        type: 'url',
+        enabled: true,
+        durationSeconds: safeDuration,
+        publishStart: publishStart || null,
+        publishEnd: publishEnd || null,
+        url: trimmedUrl,
+        createdAt: new Date().toISOString(),
+      };
+
+      await persistSlideshow({
+        ...slideshow,
+        slides: [...slideshow.slides, newSlide],
+      });
+
+      setUrlInput('');
+      setShowUrlTestFrame(false);
+      setSlideTitle('');
+      setPublishStart('');
+      setPublishEnd('');
+      return;
+    }
+
+    // Announcement slide
+    if (!textTitleInput.trim() && !textBodyInput.trim()) {
+      setFormError('Wpisz nagłówek lub treść komunikatu dla uczniów.');
+      return;
+    }
+
+    const newSlide: TvSlideItem = {
+      id: `slide_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      title: slideTitle.trim() || textTitleInput.trim() || 'Ogłoszenie szkolne',
+      type: 'announcement',
+      enabled: true,
+      durationSeconds: safeDuration,
+      publishStart: publishStart || null,
+      publishEnd: publishEnd || null,
+      textTitle: textTitleInput.trim() || slideTitle.trim() || 'Komunikat',
+      textBody: textBodyInput.trim(),
+      textTheme: textThemeInput,
+      createdAt: new Date().toISOString(),
+    };
+
+    await persistSlideshow({
+      ...slideshow,
+      slides: [...slideshow.slides, newSlide],
+    });
+
+    setTextTitleInput('');
+    setTextBodyInput('');
+    setSlideTitle('');
+    setPublishStart('');
+    setPublishEnd('');
+  };
+
+  const handleToggleSlideEnabled = async (id: string) => {
+    const nextSlides = slideshow.slides.map((s) =>
+      s.id === id ? { ...s, enabled: !s.enabled } : s
+    );
+    await persistSlideshow({ ...slideshow, slides: nextSlides });
+  };
+
+  const handlePinSlide = async (id: string) => {
+    const nextPinned = slideshow.pinnedSlideId === id ? null : id;
+    await persistSlideshow({ ...slideshow, pinnedSlideId: nextPinned });
+  };
+
+  const handleMoveSlide = async (index: number, direction: -1 | 1) => {
+    const targetIdx = index + direction;
+    if (targetIdx < 0 || targetIdx >= slideshow.slides.length) return;
+    const copy = [...slideshow.slides];
+    const [removed] = copy.splice(index, 1);
+    copy.splice(targetIdx, 0, removed);
+    await persistSlideshow({ ...slideshow, slides: copy });
+  };
+
+  const handleDuplicateSlide = async (slide: TvSlideItem) => {
+    const dup: TvSlideItem = {
+      ...slide,
+      id: `slide_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      title: `${slide.title} (kopia)`,
+      createdAt: new Date().toISOString(),
+    };
+    await persistSlideshow({
+      ...slideshow,
+      slides: [...slideshow.slides, dup],
+    });
+  };
+
+  const handleDeleteSlide = async (id: string) => {
+    const nextSlides = slideshow.slides.filter((s) => s.id !== id);
+    const nextPinned = slideshow.pinnedSlideId === id ? null : slideshow.pinnedSlideId;
+    setConfirmDeleteId(null);
+    await persistSlideshow({
+      ...slideshow,
+      pinnedSlideId: nextPinned,
+      slides: nextSlides,
+    });
+  };
+
+  const handleSaveEditedSlide = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingSlide) return;
+    if (editingSlide.publishStart && editingSlide.publishEnd && editingSlide.publishEnd <= editingSlide.publishStart) {
+      setFormError('Data zakończenia publikacji musi być późniejsza niż data rozpoczęcia.');
+      return;
+    }
+    if (editingSlide.type === 'url' && !isSafeHttpUrl(editingSlide.url)) {
+      setFormError('Adres URL musi zaczynać się od http:// lub https://');
+      return;
+    }
+    setFormError(null);
+    const nextSlides = slideshow.slides.map((s) =>
+      s.id === editingSlide.id ? editingSlide : s
+    );
+    setEditingSlide(null);
+    await persistSlideshow({ ...slideshow, slides: nextSlides });
+  };
+
+  const playlistStats = useMemo(() => {
+    const previewNow = nowTick;
+    const activeSlides = slideshow.slides.filter(
+      (s) => getSlideScheduleStatus(s, previewNow) === 'active'
+    );
+    const activeScreens = activeSlides.reduce(
+      (acc, s) => acc + (s.type === 'pdf' ? Math.max(1, s.pageCount || 1) : 1),
+      0
+    );
+    const built = buildTvPlaylist(
+      { ...slideshow, showDuring: 'always', pinnedSlideId: null },
+      status?.currentPeriod.type,
+      previewNow
+    );
+    return {
+      totalSlides: slideshow.slides.length,
+      activeCount: activeSlides.length,
+      activeScreens,
+      totalLoopSeconds: built.totalLoopSeconds,
+      scheduledCount: slideshow.slides.filter((s) => getSlideScheduleStatus(s, previewNow) === 'scheduled').length,
+      expiredCount: slideshow.slides.filter((s) => getSlideScheduleStatus(s, previewNow) === 'expired').length,
+      disabledCount: slideshow.slides.filter((s) => getSlideScheduleStatus(s, previewNow) === 'disabled').length,
+    };
+  }, [slideshow, status?.currentPeriod.type, nowTick]);
+
+  const filteredSlides = useMemo(() => {
+    if (filterMode === 'all') return slideshow.slides;
+    return slideshow.slides.filter((s) => getSlideScheduleStatus(s, nowTick) === filterMode);
+  }, [slideshow.slides, filterMode, nowTick]);
+
+  const urlEmbedSuggestion = useMemo(
+    () => detectEmbeddableUrlSuggestion(urlInput, slideDuration),
+    [urlInput, slideDuration]
+  );
+
+  const pinnedSlide = slideshow.pinnedSlideId
+    ? slideshow.slides.find((s) => s.id === slideshow.pinnedSlideId) || null
+    : null;
+
+  const playlistPreviewData = useMemo(() => {
+    const live = buildTvPlaylist(slideshow, status?.currentPeriod.type, nowTick);
+    const planned = buildTvPlaylist(
+      { ...slideshow, showDuring: 'always' },
+      status?.currentPeriod.type,
+      nowTick
+    );
+    const display = live.items.length > 0 ? live : planned;
+    const isPausedByPeriod =
+      slideshow.enabled &&
+      slideshow.displayMode !== 'bells_only' &&
+      live.items.length === 0 &&
+      planned.items.length > 0;
+
+    const urlItems = display.items
+      .map((item, idx) => ({ item, queuePosition: idx + 1 }))
+      .filter(
+        ({ item }) =>
+          item.kind === 'slide' &&
+          item.slide?.type === 'url' &&
+          Boolean(item.slide.url)
+      );
+
+    return {
+      live,
+      planned,
+      display,
+      isPausedByPeriod,
+      urlItems,
+    };
+  }, [slideshow, status?.currentPeriod.type, nowTick]);
+
+  return (
+    <div className="space-y-6">
+      {/* Top Header Banner */}
+      <div className="bg-slate-800/80 border border-slate-700/80 rounded-xl p-5 shadow-sm flex flex-wrap items-center justify-between gap-4">
+        <div className="min-w-0">
+          <h2 className="text-lg font-bold text-white flex items-center gap-2">
+            <Tv className="w-5 h-5 text-amber-400 shrink-0" />
+            <span>Pokaz TV — Slajdy, Obrazy, PDF i Strony WWW</span>
+          </h2>
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-400 mt-1 tabular-nums">
+            <span>
+              Aktywnych slajdów:{' '}
+              <strong className="text-emerald-300">{playlistStats.activeCount}</strong>/{playlistStats.totalSlides}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              Ekranów w pętli: <strong className="text-slate-200">{playlistStats.activeScreens}</strong>
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              Łączny czas pętli:{' '}
+              <strong className="text-amber-300">
+                {playlistStats.totalLoopSeconds > 0
+                  ? formatDurationSeconds(playlistStats.totalLoopSeconds)
+                  : '0 s (tylko dzwonki)'}
+              </strong>
+            </span>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleOpenTvWithAutoSave}
+            disabled={isSaving}
+            className="px-3.5 py-2 text-xs font-medium text-slate-200 bg-slate-700/80 hover:bg-slate-700 border border-slate-600/70 rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-60"
+          >
+            <MonitorPlay className="w-3.5 h-3.5 text-amber-400" />
+            <span>Otwórz Ekran TV (/tv)</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleSaveSettingsOnly}
+            disabled={isSaving}
+            className={`px-4 py-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 shadow-sm whitespace-nowrap shrink-0 ${
+              hasUnsavedSettings
+                ? 'text-slate-950 bg-amber-400 hover:bg-amber-300'
+                : 'text-slate-200 bg-slate-700 hover:bg-slate-600 border border-slate-600'
+            }`}
+          >
+            {isSaving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+            <span>
+              {isSaving
+                ? 'Zapisywanie...'
+                : hasUnsavedSettings
+                ? 'Zapisz Ustawienia Pokazu'
+                : 'Ustawienia Zapisane'}
+            </span>
+          </button>
+        </div>
+      </div>
+
+      {/* Pinned Slide Active Alert */}
+      {pinnedSlide && (
+        <div className="p-4 rounded-xl bg-amber-500/15 border border-amber-500/40 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-2.5 text-amber-100 min-w-0">
+            <Pin className="w-4 h-4 text-amber-400 shrink-0" />
+            <span>
+              Na wszystkich ekranach TV przypięty jest teraz slajd:{' '}
+              <strong className="text-white">{pinnedSlide.title}</strong>
+              {pinnedSlide.type === 'pdf' && (pinnedSlide.pageCount || 1) > 1
+                ? ` (${pinnedSlide.pageCount} stron PDF w pętli)`
+                : ''}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => handlePinSlide(pinnedSlide.id)}
+            className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <PinOff className="w-3.5 h-3.5" />
+            <span>Odepnij i wróć do pętli</span>
+          </button>
+        </div>
+      )}
+
+      {/* Global Playback & Integration Settings */}
+      <div className="bg-slate-800/80 border border-slate-700/80 rounded-xl p-5 shadow-sm space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-700/60">
+          <div>
+            <h3 className="text-sm font-bold text-white uppercase tracking-wider">
+              Sposób wyświetlania na ekranie TV (/tv)
+            </h3>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Zdecyduj, jak pętla slajdów współpracuje z zegarem i harmonogramem dzwonków
+            </p>
+          </div>
+
+          <label className="flex items-center gap-2.5 text-xs font-semibold text-slate-200 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={slideshow.enabled}
+              onChange={(e) => updateSettings({ enabled: e.target.checked })}
+              className="w-4 h-4 rounded bg-slate-900 border-slate-700 text-amber-400 focus:ring-0 cursor-pointer"
+            />
+            <span>Pokaz slajdów włączony</span>
+          </label>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
+          <div>
+            <label className="block text-slate-300 font-medium mb-1">Tryb ekranu TV</label>
+            <select
+              value={slideshow.displayMode}
+              onChange={(e) => updateSettings({ displayMode: e.target.value as TvDisplayMode })}
+              className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-slate-100 focus:outline-none focus:border-amber-400"
+            >
+              <option value="interleaved">Naprzemiennie (Dzwonki ↔ Slajdy)</option>
+              <option value="slides_with_bar">Ciągły pokaz slajdów + pasek dzwonków</option>
+              <option value="slides_only">Tylko slajdy (pełny ekran)</option>
+              <option value="bells_only">Tylko ekran dzwonków (bez slajdów)</option>
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-slate-300 font-medium mb-1">
+              Czas ekranu dzwonków w pętli (s)
+            </label>
+            <NumericDurationInput
+              min={3}
+              max={600}
+              fallback={15}
+              disabled={slideshow.displayMode !== 'interleaved'}
+              value={slideshow.bellsDurationSeconds}
+              onChangeValue={(val) => updateSettings({ bellsDurationSeconds: val })}
+              className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-amber-300 font-mono tabular-nums focus:outline-none focus:border-amber-400 disabled:opacity-40"
+            />
+          </div>
+
+          <div>
+            <label className="block text-slate-300 font-medium mb-1">Kiedy wyświetlać slajdy</label>
+            <select
+              value={slideshow.showDuring}
+              onChange={(e) => updateSettings({ showDuring: e.target.value as TvShowDuring })}
+              className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-slate-100 focus:outline-none focus:border-amber-400"
+            >
+              <option value="always">Zawsze (cały dzień)</option>
+              <option value="breaks_only">Tylko podczas przerw</option>
+              <option value="outside_lessons">Poza lekcjami (przerwy, przed i po)</option>
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-slate-300 font-medium mb-1">Animacja przejścia</label>
+            <select
+              value={slideshow.transition}
+              onChange={(e) => updateSettings({ transition: e.target.value as 'fade' | 'none' })}
+              className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-slate-100 focus:outline-none focus:border-amber-400"
+            >
+              <option value="fade">Płynne przenikanie (Fade)</option>
+              <option value="none">Natychmiastowe przełączenie</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-x-6 gap-y-2 pt-1 text-xs">
+          <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={slideshow.showClockBarOnSlides}
+              onChange={(e) => updateSettings({ showClockBarOnSlides: e.target.checked })}
+              className="w-4 h-4 rounded bg-slate-900 border-slate-700 text-amber-400 focus:ring-0"
+            />
+            <span>Pokazuj kompaktowy pasek zegara i najbliższego dzwonka pod slajdami</span>
+          </label>
+
+          <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={slideshow.showSlideProgress}
+              onChange={(e) => updateSettings({ showSlideProgress: e.target.checked })}
+              className="w-4 h-4 rounded bg-slate-900 border-slate-700 text-amber-400 focus:ring-0"
+            />
+            <span>Pokazuj pasek postępu slajdu i licznik stron (np. PDF str. 2/3)</span>
+          </label>
+        </div>
+      </div>
+
+      {/* Main 2-Column Workspace: Left Creator + Right Playlist Queue */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+        {/* Left: Add New Slide (5 cols) */}
+        <div className="lg:col-span-5 min-w-0 bg-slate-800/80 border border-slate-700/80 rounded-xl p-5 shadow-sm space-y-4">
+          <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-700/60">
+            <h3 className="text-sm font-bold text-white uppercase tracking-wider flex items-center gap-2">
+              <Plus className="w-4 h-4 text-amber-400" />
+              <span>Dodaj Element do Pokazu</span>
+            </h3>
+          </div>
+
+          {/* Segmented Creator Type Selector */}
+          <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-slate-900 border border-slate-700/80 text-xs">
+            <button
+              type="button"
+              onClick={() => {
+                setCreatorKind('file');
+                setFormError(null);
+              }}
+              className={`py-2 px-2 rounded-md font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                creatorKind === 'file'
+                  ? 'bg-amber-400 text-slate-950 font-semibold'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <ImageIcon className="w-3.5 h-3.5 shrink-0" />
+              <span>Zdjęcie / PDF</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setCreatorKind('url');
+                setFormError(null);
+              }}
+              className={`py-2 px-2 rounded-md font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                creatorKind === 'url'
+                  ? 'bg-amber-400 text-slate-950 font-semibold'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <Globe className="w-3.5 h-3.5 shrink-0" />
+              <span>Adres URL</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setCreatorKind('announcement');
+                setFormError(null);
+              }}
+              className={`py-2 px-2 rounded-md font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                creatorKind === 'announcement'
+                  ? 'bg-amber-400 text-slate-950 font-semibold'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <Megaphone className="w-3.5 h-3.5 shrink-0" />
+              <span>Komunikat</span>
+            </button>
+          </div>
+
+          {formError && (
+            <div className="p-3 rounded-lg bg-rose-950/60 border border-rose-800/80 text-xs text-rose-200 flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+              <span>{formError}</span>
+            </div>
+          )}
+
+          <form onSubmit={handleAddSlide} className="space-y-3.5 text-xs">
+            {/* Kind 1: File (Image or PDF) */}
+            {creatorKind === 'file' && (
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-slate-300 font-medium mb-1">
+                    Plik graficzny lub dokument PDF *
+                  </label>
+                  <label className="flex flex-col items-center justify-center gap-2 p-4 rounded-lg border border-dashed border-slate-600 bg-slate-900/70 hover:border-amber-400/70 hover:bg-slate-900 transition-colors cursor-pointer text-center">
+                    <Upload className="w-5 h-5 text-amber-400" />
+                    <span className="text-slate-200 font-medium break-all">
+                      {selectedFile ? selectedFile.name : 'Kliknij, aby wybrać zdjęcie lub plik PDF'}
+                    </span>
+                    <span className="text-[11px] text-slate-400">
+                      JPG, PNG, WEBP, GIF lub wielostronicowy PDF (maks. 35 MB)
+                    </span>
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept=".jpg,.jpeg,.png,.webp,.gif,.pdf,application/pdf,image/*"
+                      onChange={(e) => void handleFileSelected(e.target.files?.[0] || null)}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+
+                {selectedFile &&
+                  (selectedFile.type === 'application/pdf' ||
+                    selectedFile.name.toLowerCase().endsWith('.pdf')) && (
+                    <div className="p-3 rounded-lg bg-sky-950/40 border border-sky-700/60 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-sky-200 font-semibold flex items-center gap-1.5">
+                          <FileText className="w-3.5 h-3.5 text-sky-400" />
+                          {isAnalyzingFile
+                            ? 'Liczenie stron dokumentu PDF...'
+                            : `Wykryto ${detectedPdfPages} ${
+                                detectedPdfPages === 1
+                                  ? 'stronę'
+                                  : detectedPdfPages < 5
+                                  ? 'strony'
+                                  : 'stron'
+                              } PDF`}
+                        </span>
+                        <span className="font-mono text-amber-300 tabular-nums font-bold">
+                          Łącznie: {formatDurationSeconds(detectedPdfPages * (slideDuration || 10))}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-300">
+                        Każda strona PDF wyświetli się jako osobny slajd przez ustawiony czas pojedynczego slajdu ({slideDuration || 10} s).
+                      </p>
+                      <div className="flex items-center gap-2 pt-0.5">
+                        <label className="text-[11px] text-slate-400">Liczba stron do emisji:</label>
+                        <NumericDurationInput
+                          min={1}
+                          max={500}
+                          fallback={1}
+                          value={detectedPdfPages}
+                          onChangeValue={setDetectedPdfPages}
+                          className="w-20 px-2 py-1 bg-slate-950 border border-slate-700 rounded text-slate-100 font-mono tabular-nums"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                <div>
+                  <label className="block text-slate-300 font-medium mb-1">Dopasowanie na ekranie</label>
+                  <select
+                    value={slideFitMode}
+                    onChange={(e) => setSlideFitMode(e.target.value as TvSlideFitMode)}
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-slate-100 focus:outline-none focus:border-amber-400"
+                  >
+                    <option value="contain">Dopasuj cały slajd (bez przycinania)</option>
+                    <option value="cover">Wypełnij cały ekran (przytnij krawędzie)</option>
+                  </select>
+                </div>
+              </div>
+            )}
+
+            {/* Kind 2: URL */}
+            {creatorKind === 'url' && (
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-slate-300 font-medium mb-1">
+                    Adres URL strony WWW lub prezentacji *
+                  </label>
+                  <input
+                    type="url"
+                    required
+                    value={urlInput}
+                    onChange={(e) => setUrlInput(e.target.value)}
+                    placeholder="https://twojaszkola.pl/plan-zajec"
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-amber-200 font-mono focus:outline-none focus:border-amber-400"
+                  />
+                  <p className="text-[11px] text-slate-400 mt-1">
+                    Strona zostanie osadzona w pełnoekranowej ramce na TV (wymagany brak blokady X-Frame-Options po stronie serwera docelowego).
+                  </p>
+                </div>
+
+                {urlEmbedSuggestion && (
+                  <button
+                    type="button"
+                    onClick={() => setUrlInput(urlEmbedSuggestion.embedUrl)}
+                    className="w-full p-2.5 rounded-lg bg-emerald-950/50 hover:bg-emerald-900/60 border border-emerald-700/70 text-emerald-200 text-left flex items-center gap-2 cursor-pointer transition-colors"
+                  >
+                    <Sparkles className="w-4 h-4 text-emerald-400 shrink-0" />
+                    <span className="text-[11px] font-medium">{urlEmbedSuggestion.label}</span>
+                  </button>
+                )}
+
+                {isSafeHttpUrl(urlInput) && (
+                  <div className="space-y-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowUrlTestFrame((prev) => !prev)}
+                      className="text-[11px] text-amber-300 hover:underline flex items-center gap-1 cursor-pointer"
+                    >
+                      <Eye className="w-3.5 h-3.5" />
+                      <span>{showUrlTestFrame ? 'Ukryj testowy podgląd URL' : 'Przetestuj osadzanie URL poniżej'}</span>
+                    </button>
+
+                    {showUrlTestFrame && (
+                      <div className="rounded-lg border border-slate-700 bg-slate-950 overflow-hidden h-44">
+                        <iframe
+                          src={urlInput}
+                          title="Test osadzania URL"
+                          sandbox="allow-scripts allow-same-origin allow-forms allow-presentation"
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full border-0 bg-white"
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Kind 3: School Announcement Slide */}
+            {creatorKind === 'announcement' && (
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-slate-300 font-medium mb-1">Nagłówek komunikatu *</label>
+                  <input
+                    type="text"
+                    maxLength={160}
+                    value={textTitleInput}
+                    onChange={(e) => setTextTitleInput(e.target.value)}
+                    placeholder="np. Zebranie z Rodzicami — Czwartek 17:00"
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-slate-100 focus:outline-none focus:border-amber-400"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-slate-300 font-medium mb-1">Treść ogłoszenia</label>
+                  <textarea
+                    rows={3}
+                    maxLength={1200}
+                    value={textBodyInput}
+                    onChange={(e) => setTextBodyInput(e.target.value)}
+                    placeholder="np. Zapraszamy wszystkich rodziców klas 1–4 do auli szkolnej na spotkanie organizacyjne."
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-slate-100 focus:outline-none focus:border-amber-400"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-slate-300 font-medium mb-1">Styl wizualny tablicy</label>
+                  <select
+                    value={textThemeInput}
+                    onChange={(e) => setTextThemeInput(e.target.value as TvAnnouncementTheme)}
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-slate-100 focus:outline-none focus:border-amber-400"
+                  >
+                    {ANNOUNCEMENT_THEMES.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            )}
+
+            {/* Common Fields: Title & Duration */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+              <div className="sm:col-span-2">
+                <label className="block text-slate-300 font-medium mb-1">Nazwa robocza na liście</label>
+                <input
+                  type="text"
+                  maxLength={140}
+                  value={slideTitle}
+                  onChange={(e) => setSlideTitle(e.target.value)}
+                  placeholder="np. Plakat Konkursowy"
+                  className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-slate-100 focus:outline-none focus:border-amber-400"
+                />
+              </div>
+
+              <div>
+                <label className="block text-slate-300 font-medium mb-1">
+                  {creatorKind === 'file' &&
+                  selectedFile &&
+                  (selectedFile.type === 'application/pdf' ||
+                    selectedFile.name.toLowerCase().endsWith('.pdf'))
+                    ? 'Czas 1 strony (s)'
+                    : 'Czas slajdu (s)'}
+                </label>
+                <NumericDurationInput
+                  min={2}
+                  max={3600}
+                  fallback={10}
+                  required
+                  value={slideDuration}
+                  onChangeValue={setSlideDuration}
+                  className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-amber-300 font-mono tabular-nums focus:outline-none focus:border-amber-400"
+                />
+              </div>
+            </div>
+
+            {/* Publication Window: Start & End Date + Time */}
+            <div className="p-3 rounded-lg bg-slate-900/60 border border-slate-700/70 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-slate-200 flex items-center gap-1.5">
+                  <Calendar className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Okno publikacji (opcjonalne)</span>
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => applyQuickEndPreset(24)}
+                    className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
+                  >
+                    +24h
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyQuickEndPreset(24 * 7)}
+                    className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
+                  >
+                    +7 dni
+                  </button>
+                  {(publishStart || publishEnd) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPublishStart('');
+                        setPublishEnd('');
+                      }}
+                      className="px-2 py-0.5 rounded bg-slate-800 hover:bg-rose-950 text-rose-300 cursor-pointer"
+                    >
+                      Wyczyść
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div className="min-w-0">
+                  <label className="block text-[11px] text-slate-400 mb-1">Początek publikacji</label>
+                  <input
+                    type="datetime-local"
+                    value={publishStart}
+                    onChange={(e) => setPublishStart(e.target.value)}
+                    className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-700 rounded text-slate-200 font-mono text-[11px] focus:outline-none focus:border-amber-400"
+                  />
+                </div>
+                <div className="min-w-0">
+                  <label className="block text-[11px] text-slate-400 mb-1">Koniec publikacji</label>
+                  <input
+                    type="datetime-local"
+                    value={publishEnd}
+                    onChange={(e) => setPublishEnd(e.target.value)}
+                    className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-700 rounded text-slate-200 font-mono text-[11px] focus:outline-none focus:border-amber-400"
+                  />
+                </div>
+              </div>
+              <p className="text-[10px] text-slate-400">
+                Puste pola oznaczają publikację bezterminową od momentu dodania.
+              </p>
+            </div>
+
+            <button
+              type="submit"
+              disabled={isUploading || isAnalyzingFile}
+              className="w-full py-2.5 px-4 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 font-semibold text-xs transition-colors cursor-pointer flex items-center justify-center gap-2 shadow-sm"
+            >
+              {isUploading ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Przesyłanie i zapisywanie...</span>
+                </>
+              ) : (
+                <>
+                  <Plus className="w-4 h-4" />
+                  <span>Dodaj do pętli pokazu TV</span>
+                </>
+              )}
+            </button>
+          </form>
+        </div>
+
+        {/* Right: Playlist Queue (7 cols) */}
+        <div className="lg:col-span-7 min-w-0 bg-slate-800/80 border border-slate-700/80 rounded-xl p-5 shadow-sm space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-700/60">
+            <div>
+              <h3 className="text-sm font-bold text-white uppercase tracking-wider">
+                Kolejka Slajdów w Pętli ({slideshow.slides.length})
+              </h3>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Wszystkie aktywne slajdy odtwarzają się automatycznie w pętli zgodnie z kolejnością
+              </p>
+            </div>
+
+            {/* Filter Segmented Control */}
+            <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg bg-slate-900 border border-slate-700/80 text-[11px]">
+              {(
+                [
+                  { id: 'all', label: `Wszystkie (${playlistStats.totalSlides})` },
+                  { id: 'active', label: `Aktywne (${playlistStats.activeCount})` },
+                  { id: 'scheduled', label: `Zaplanowane (${playlistStats.scheduledCount})` },
+                  { id: 'expired', label: `Wygasłe (${playlistStats.expiredCount})` },
+                ] as { id: FilterMode; label: string }[]
+              ).map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setFilterMode(f.id)}
+                  className={`px-2.5 py-1 rounded transition-colors cursor-pointer whitespace-nowrap ${
+                    filterMode === f.id
+                      ? 'bg-amber-400 text-slate-950 font-semibold'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {filteredSlides.length === 0 ? (
+            <div className="p-8 rounded-xl bg-slate-900/50 border border-slate-700/50 text-center space-y-2">
+              <Tv className="w-8 h-8 text-slate-500 mx-auto" />
+              <div className="text-sm font-semibold text-slate-200">
+                {slideshow.slides.length === 0
+                  ? 'Brak slajdów w pokazie TV'
+                  : 'Brak slajdów spełniających wybrany filtr'}
+              </div>
+              <p className="text-xs text-slate-400 max-w-md mx-auto">
+                {slideshow.slides.length === 0
+                  ? 'Dodaj pierwsze zdjęcie, wielostronicowy plik PDF, adres strony WWW lub szkolne ogłoszenie po lewej stronie.'
+                  : 'Zmień filtr powyżej, aby zobaczyć pozostałe slajdy.'}
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {filteredSlides.map((slide) => {
+                const realIdx = slideshow.slides.findIndex((s) => s.id === slide.id);
+                const schedStatus = getSlideScheduleStatus(slide, nowTick);
+                const totalDur = getSlideTotalDuration(slide);
+                const isPinned = slideshow.pinnedSlideId === slide.id;
+
+                return (
+                  <div
+                    key={slide.id}
+                    className={`p-3.5 rounded-xl border transition-colors ${
+                      isPinned
+                        ? 'bg-amber-500/10 border-amber-500/60'
+                        : schedStatus === 'active'
+                        ? 'bg-slate-900/75 border-slate-700/80'
+                        : 'bg-slate-950/60 border-slate-800 opacity-80'
+                    }`}
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      {/* Left: Thumbnail & Metadata */}
+                      <div className="flex items-start gap-3 min-w-0">
+                        {/* Thumbnail Box */}
+                        <div className="w-16 h-12 rounded-lg bg-slate-950 border border-slate-700/80 flex items-center justify-center overflow-hidden shrink-0">
+                          {slide.type === 'image' && slide.mediaUrl ? (
+                            <img
+                              src={slide.mediaUrl}
+                              alt={slide.title}
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-cover"
+                            />
+                          ) : slide.type === 'pdf' ? (
+                            <div className="flex flex-col items-center justify-center text-sky-400">
+                              <FileText className="w-4 h-4" />
+                              <span className="text-[10px] font-mono font-bold tabular-nums">
+                                {slide.pageCount || 1} str.
+                              </span>
+                            </div>
+                          ) : slide.type === 'url' ? (
+                            <Globe className="w-5 h-5 text-emerald-400" />
+                          ) : (
+                            <Megaphone className="w-5 h-5 text-amber-400" />
+                          )}
+                        </div>
+
+                        {/* Title + Clean Unboxed Metadata */}
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                            <span className="font-bold text-sm text-white truncate max-w-[280px] sm:max-w-xs">
+                              {slide.title}
+                            </span>
+                            {isPinned && (
+                              <span className="text-[11px] font-semibold text-amber-300 flex items-center gap-1">
+                                <Pin className="w-3 h-3" /> Przypięty
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-400 tabular-nums">
+                            <span className="text-slate-300 font-medium">
+                              {slide.type === 'image'
+                                ? 'Obraz'
+                                : slide.type === 'pdf'
+                                ? `PDF (${slide.pageCount || 1} str.)`
+                                : slide.type === 'url'
+                                ? 'Strona WWW'
+                                : 'Komunikat'}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span className="text-amber-300 font-mono">
+                              {slide.type === 'pdf' && (slide.pageCount || 1) > 1
+                                ? `${slide.durationSeconds} s/str. = ${formatDurationSeconds(totalDur)} łącznie`
+                                : formatDurationSeconds(slide.durationSeconds)}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span
+                              className={
+                                schedStatus === 'active'
+                                  ? 'text-emerald-400 font-semibold'
+                                  : schedStatus === 'scheduled'
+                                  ? 'text-sky-300 font-semibold'
+                                  : schedStatus === 'expired'
+                                  ? 'text-rose-400 font-semibold'
+                                  : 'text-slate-500 font-semibold'
+                              }
+                            >
+                              {schedStatus === 'active'
+                                ? 'Aktywny teraz'
+                                : schedStatus === 'scheduled'
+                                ? 'Zaplanowany'
+                                : schedStatus === 'expired'
+                                ? 'Wygasł'
+                                : 'Wyłączony'}
+                            </span>
+                          </div>
+
+                          {(slide.publishStart || slide.publishEnd || slide.url) && (
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-400 font-mono">
+                              {slide.publishStart && (
+                                <span>Od: {slide.publishStart.replace('T', ' ')}</span>
+                              )}
+                              {slide.publishStart && slide.publishEnd && <span aria-hidden="true">·</span>}
+                              {slide.publishEnd && (
+                                <span>Do: {slide.publishEnd.replace('T', ' ')}</span>
+                              )}
+                              {slide.type === 'url' && slide.url && (
+                                <span className="truncate max-w-[280px] text-slate-400" title={slide.url}>
+                                  {slide.url}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Right: Controls */}
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleToggleSlideEnabled(slide.id)}
+                          title={slide.enabled ? 'Wyłącz slajd' : 'Włącz slajd'}
+                          className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold cursor-pointer transition-colors ${
+                            slide.enabled
+                              ? 'bg-emerald-950/60 border-emerald-700/70 text-emerald-300 hover:bg-emerald-900/60'
+                              : 'bg-slate-800 border-slate-700 text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          {slide.enabled ? 'Wł.' : 'Wył.'}
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => handlePinSlide(slide.id)}
+                          title={isPinned ? 'Odepnij z ekranu TV' : 'Pokaż teraz na wszystkich TV'}
+                          className={`p-1.5 rounded-lg border cursor-pointer transition-colors ${
+                            isPinned
+                              ? 'bg-amber-400 text-slate-950 border-amber-400'
+                              : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-300'
+                          }`}
+                        >
+                          {isPinned ? <PinOff className="w-3.5 h-3.5" /> : <Pin className="w-3.5 h-3.5" />}
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPreviewSlide(slide);
+                            setPreviewPdfPage(1);
+                          }}
+                          title="Podgląd slajdu"
+                          className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFormError(null);
+                            setEditingSlide({ ...slide });
+                          }}
+                          title="Edytuj czas, daty i treść"
+                          className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 cursor-pointer"
+                        >
+                          <Edit3 className="w-3.5 h-3.5 text-amber-400" />
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={realIdx <= 0}
+                          onClick={() => handleMoveSlide(realIdx, -1)}
+                          title="Przesuń w górę"
+                          className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 disabled:opacity-30 cursor-pointer"
+                        >
+                          <ArrowUp className="w-3.5 h-3.5" />
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={realIdx < 0 || realIdx >= slideshow.slides.length - 1}
+                          onClick={() => handleMoveSlide(realIdx, 1)}
+                          title="Przesuń w dół"
+                          className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 disabled:opacity-30 cursor-pointer"
+                        >
+                          <ArrowDown className="w-3.5 h-3.5" />
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => handleDuplicateSlide(slide)}
+                          title="Duplikuj slajd"
+                          className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 cursor-pointer"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                        </button>
+
+                        {confirmDeleteId === slide.id ? (
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteSlide(slide.id)}
+                              className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-semibold cursor-pointer"
+                            >
+                              Usuń
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="p-1 rounded bg-slate-800 text-slate-300 cursor-pointer"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(slide.id)}
+                            title="Usuń slajd"
+                            className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-950 border border-slate-700 hover:border-rose-800 text-slate-400 hover:text-rose-300 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Playlist Loop Preview Section */}
+      <section
+        aria-labelledby="tv-playlist-preview-heading"
+        className="bg-slate-800/80 border border-slate-700/80 rounded-xl p-5 shadow-sm space-y-5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-700/60">
+          <div>
+            <h3
+              id="tv-playlist-preview-heading"
+              className="text-sm font-bold text-white uppercase tracking-wider flex items-center gap-2"
+            >
+              <ListOrdered className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>Podgląd listy odtwarzania</span>
+            </h3>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Miniatury plików (PDF strona po stronie, zdjęcia) oraz lista adresów URL w dokładnej kolejności zaplanowanej pętli TV
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs tabular-nums">
+            {!slideshow.enabled || slideshow.displayMode === 'bells_only' ? (
+              <span className="text-slate-400 font-medium">
+                Pokaz wyłączony — na TV wyświetla się wyłącznie ekran dzwonków
+              </span>
+            ) : playlistPreviewData.display.pinnedActive ? (
+              <span className="text-amber-300 font-semibold">
+                Tryb przypiętego slajdu · {playlistPreviewData.display.items.length}{' '}
+                {playlistPreviewData.display.items.length === 1 ? 'ekran' : 'ekranów'} (
+                {formatDurationSeconds(playlistPreviewData.display.totalLoopSeconds)})
+              </span>
+            ) : playlistPreviewData.isPausedByPeriod ? (
+              <span className="text-sky-300 font-semibold">
+                Wstrzymany na czas lekcji · Zaplanowana pętla:{' '}
+                {playlistPreviewData.display.items.length} ekranów (
+                {formatDurationSeconds(playlistPreviewData.display.totalLoopSeconds)})
+              </span>
+            ) : playlistPreviewData.display.items.length > 0 ? (
+              <span className="text-emerald-300 font-semibold">
+                Aktywna kolejka · {playlistPreviewData.display.items.length}{' '}
+                {playlistPreviewData.display.items.length === 1
+                  ? 'ekran'
+                  : playlistPreviewData.display.items.length < 5
+                  ? 'ekrany'
+                  : 'ekranów'}{' '}
+                ({formatDurationSeconds(playlistPreviewData.display.totalLoopSeconds)})
+              </span>
+            ) : (
+              <span className="text-slate-400">Brak aktywnych elementów w kolejce</span>
+            )}
+          </div>
+        </div>
+
+        {playlistPreviewData.display.items.length === 0 ? (
+          <div className="p-6 rounded-xl bg-slate-900/50 border border-slate-700/50 text-center space-y-1.5">
+            <MonitorPlay className="w-7 h-7 text-slate-500 mx-auto" />
+            <div className="text-xs font-semibold text-slate-200">
+              {!slideshow.enabled || slideshow.displayMode === 'bells_only'
+                ? 'Pokaz slajdów jest obecnie wyłączony w ustawieniach powyżej'
+                : 'Kolejka odtwarzania jest obecnie pusta'}
+            </div>
+            <p className="text-[11px] text-slate-400 max-w-lg mx-auto">
+              Dodaj i aktywuj zdjęcia, dokumenty PDF, adresy URL lub komunikaty, aby zobaczyć tutaj podgląd ich kolejności i miniatur w pętli TV.
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-5">
+            {/* Visual Thumbnail Strip in Planned Loop Order */}
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-slate-200">
+                  Kolejność wyświetlania w pętli ({playlistPreviewData.display.items.length})
+                </span>
+                {playlistPreviewData.display.items.length > 24 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllPreviewItems((prev) => !prev)}
+                    className="text-[11px] text-amber-300 hover:underline cursor-pointer"
+                  >
+                    {showAllPreviewItems
+                      ? 'Zwiń do pierwszych 24 ekranów'
+                      : `Pokaż wszystkie ${playlistPreviewData.display.items.length} ekranów`}
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-3">
+                {(showAllPreviewItems
+                  ? playlistPreviewData.display.items
+                  : playlistPreviewData.display.items.slice(0, 24)
+                ).map((item, idx) => {
+                  const pos = idx + 1;
+
+                  if (item.kind === 'bells') {
+                    return (
+                      <div
+                        key={item.key}
+                        className="rounded-lg bg-slate-900/80 border border-amber-500/40 overflow-hidden flex flex-col"
+                      >
+                        <div className="aspect-video bg-slate-950 relative flex flex-col items-center justify-center gap-1.5 border-b border-slate-800 p-2 text-center">
+                          <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-slate-950/90 border border-slate-700/80 text-[10px] font-mono font-bold text-amber-300 tabular-nums">
+                            #{pos}
+                          </span>
+                          <span className="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded bg-slate-950/90 border border-slate-700/80 text-[10px] font-mono text-slate-200 tabular-nums">
+                            {item.durationSeconds} s
+                          </span>
+                          <Bell className="w-6 h-6 text-amber-400" />
+                          <span className="text-[10px] font-semibold text-amber-200">
+                            Ekran dzwonków
+                          </span>
+                        </div>
+                        <div className="p-2 space-y-0.5">
+                          <div className="text-[11px] font-semibold text-white truncate">
+                            Zegar i harmonogram
+                          </div>
+                          <div className="text-[10px] text-slate-400 tabular-nums truncate">
+                            Plansza TV · {formatDurationSeconds(item.durationSeconds)}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  const slide = item.slide;
+                  if (!slide) return null;
+                  const theme =
+                    ANNOUNCEMENT_THEMES.find((t) => t.id === slide.textTheme) ||
+                    ANNOUNCEMENT_THEMES[0];
+                  const safeHostname = (() => {
+                    if (slide.type !== 'url' || !slide.url) return '';
+                    try {
+                      return new URL(slide.url).hostname;
+                    } catch {
+                      return slide.url;
+                    }
+                  })();
+
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      onClick={() => {
+                        setPreviewSlide(slide);
+                        setPreviewPdfPage(item.pageNumber || 1);
+                      }}
+                      title={`Podgląd: ${slide.title}`}
+                      className="group text-left rounded-lg bg-slate-900/80 border border-slate-700/80 hover:border-amber-400/70 overflow-hidden flex flex-col transition-colors cursor-pointer"
+                    >
+                      <div className="w-full aspect-video bg-slate-950 relative flex items-center justify-center overflow-hidden border-b border-slate-800">
+                        <span className="absolute top-1.5 left-1.5 z-10 px-1.5 py-0.5 rounded bg-slate-950/90 border border-slate-700/80 text-[10px] font-mono font-bold text-amber-300 tabular-nums">
+                          #{pos}
+                        </span>
+                        <span className="absolute top-1.5 right-1.5 z-10 px-1.5 py-0.5 rounded bg-slate-950/90 border border-slate-700/80 text-[10px] font-mono text-slate-200 tabular-nums">
+                          {item.durationSeconds} s
+                        </span>
+
+                        {slide.type === 'image' && slide.mediaUrl && (
+                          <img
+                            src={slide.mediaUrl}
+                            alt={slide.title}
+                            referrerPolicy="no-referrer"
+                            className={`w-full h-full transition-transform duration-300 group-hover:scale-105 ${
+                              slide.fitMode === 'cover' ? 'object-cover' : 'object-contain'
+                            }`}
+                          />
+                        )}
+
+                        {slide.type === 'pdf' && slide.mediaUrl && (
+                          <>
+                            <PdfSlideCanvas
+                              url={slide.mediaUrl}
+                              pageNumber={item.pageNumber || 1}
+                              fitMode={slide.fitMode}
+                              compact
+                              className="w-full h-full"
+                            />
+                            <span className="absolute bottom-1.5 right-1.5 z-10 px-1.5 py-0.5 rounded bg-slate-950/90 border border-sky-700/70 text-[10px] font-mono text-sky-300 tabular-nums">
+                              str. {item.pageNumber || 1}/{item.totalPages || 1}
+                            </span>
+                          </>
+                        )}
+
+                        {slide.type === 'url' && (
+                          <div className="w-full h-full flex flex-col items-center justify-center gap-1 px-2 text-center bg-emerald-950/20">
+                            <Globe className="w-5 h-5 text-emerald-400 shrink-0" />
+                            <span className="text-[10px] font-mono text-emerald-200 truncate max-w-full">
+                              {safeHostname}
+                            </span>
+                          </div>
+                        )}
+
+                        {slide.type === 'announcement' && (
+                          <div
+                            className={`w-full h-full p-2.5 flex flex-col items-center justify-center text-center gap-1 ${theme.bg}`}
+                          >
+                            <Megaphone className={`w-4 h-4 shrink-0 ${theme.accent}`} />
+                            <span className="text-[10px] font-bold text-white line-clamp-2 leading-tight">
+                              {slide.textTitle || slide.title}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="p-2 w-full space-y-0.5">
+                        <div className="text-[11px] font-semibold text-white truncate group-hover:text-amber-200">
+                          {slide.title}
+                        </div>
+                        <div className="text-[10px] text-slate-400 tabular-nums truncate">
+                          {slide.type === 'pdf'
+                            ? `PDF str. ${item.pageNumber || 1}/${item.totalPages || 1}`
+                            : slide.type === 'image'
+                            ? 'Zdjęcie'
+                            : slide.type === 'url'
+                            ? 'Adres URL'
+                            : 'Komunikat'}{' '}
+                          · {formatDurationSeconds(item.durationSeconds)}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Ordered List of URLs in the Planned Loop */}
+            <div className="pt-3 border-t border-slate-700/60 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className="text-xs font-bold text-slate-200 uppercase tracking-wider flex items-center gap-1.5">
+                  <Globe className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span>Adresy URL w kolejności pętli ({playlistPreviewData.urlItems.length})</span>
+                </h4>
+              </div>
+
+              {playlistPreviewData.urlItems.length === 0 ? (
+                <p className="text-xs text-slate-400">
+                  Brak aktywnych adresów URL w zaplanowanej kolejce odtwarzania.
+                </p>
+              ) : (
+                <ol className="space-y-2">
+                  {playlistPreviewData.urlItems.map(({ item, queuePosition }) => {
+                    const slide = item.slide;
+                    if (!slide || !slide.url) return null;
+                    const validUrl = isSafeHttpUrl(slide.url);
+
+                    return (
+                      <li
+                        key={item.key}
+                        className="p-2.5 rounded-lg bg-slate-900/70 border border-slate-700/80 flex flex-wrap items-center justify-between gap-3 text-xs"
+                      >
+                        <div className="flex items-center gap-3 min-w-0 flex-1">
+                          <span className="px-2 py-0.5 rounded bg-slate-950 border border-slate-700 font-mono text-[11px] font-bold text-amber-300 tabular-nums shrink-0">
+                            #{queuePosition}
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                              <span className="font-semibold text-white truncate max-w-xs">
+                                {slide.title}
+                              </span>
+                              <span className="text-[11px] text-amber-300 font-mono tabular-nums">
+                                {formatDurationSeconds(item.durationSeconds)}
+                              </span>
+                              {(slide.publishStart || slide.publishEnd) && (
+                                <span className="text-[11px] text-slate-400 font-mono">
+                                  {slide.publishStart ? `Od: ${slide.publishStart.replace('T', ' ')}` : ''}
+                                  {slide.publishStart && slide.publishEnd ? ' · ' : ''}
+                                  {slide.publishEnd ? `Do: ${slide.publishEnd.replace('T', ' ')}` : ''}
+                                </span>
+                              )}
+                            </div>
+                            {validUrl ? (
+                              <a
+                                href={slide.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="text-[11px] font-mono text-emerald-300 hover:text-emerald-200 hover:underline truncate block mt-0.5"
+                                title={slide.url}
+                              >
+                                {slide.url}
+                              </a>
+                            ) : (
+                              <span className="text-[11px] font-mono text-slate-400 truncate block mt-0.5">
+                                {slide.url}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPreviewSlide(slide);
+                              setPreviewPdfPage(1);
+                            }}
+                            className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px] flex items-center gap-1 cursor-pointer"
+                          >
+                            <Eye className="w-3.5 h-3.5 text-amber-400" />
+                            <span>Podgląd</span>
+                          </button>
+                          {validUrl && (
+                            <a
+                              href={slide.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 hover:text-white"
+                              title="Otwórz URL w nowej karcie"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                            </a>
+                          )}
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ol>
+              )}
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* Edit Slide Modal */}
+      {editingSlide && (
+        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-lg max-h-[92dvh] overflow-y-auto bg-slate-900 border border-slate-700 rounded-xl p-5 shadow-2xl space-y-4 text-xs">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-800">
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <Edit3 className="w-4 h-4 text-amber-400" />
+                <span>Edycja slajdu</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingSlide(null)}
+                className="p-1 text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveEditedSlide} className="space-y-3.5">
+              <div>
+                <label className="block text-slate-300 font-medium mb-1">Nazwa slajdu</label>
+                <input
+                  type="text"
+                  required
+                  maxLength={140}
+                  value={editingSlide.title}
+                  onChange={(e) => setEditingSlide({ ...editingSlide, title: e.target.value })}
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-slate-100 focus:outline-none focus:border-amber-400"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-slate-300 font-medium mb-1">
+                    {editingSlide.type === 'pdf'
+                      ? 'Czas wyświetlania 1 strony (s)'
+                      : 'Czas wyświetlania (s)'}
+                  </label>
+                  <NumericDurationInput
+                    min={2}
+                    max={3600}
+                    fallback={10}
+                    required
+                    value={editingSlide.durationSeconds}
+                    onChangeValue={(val) =>
+                      setEditingSlide({ ...editingSlide, durationSeconds: val })
+                    }
+                    className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-amber-300 font-mono tabular-nums"
+                  />
+                </div>
+
+                {editingSlide.type === 'pdf' && (
+                  <div>
+                    <label className="block text-slate-300 font-medium mb-1">
+                      Liczba stron PDF (łącznie: {formatDurationSeconds(getSlideTotalDuration(editingSlide))})
+                    </label>
+                    <NumericDurationInput
+                      min={1}
+                      max={500}
+                      fallback={1}
+                      value={editingSlide.pageCount || 1}
+                      onChangeValue={(val) =>
+                        setEditingSlide({ ...editingSlide, pageCount: val })
+                      }
+                      className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-slate-100 font-mono tabular-nums"
+                    />
+                  </div>
+                )}
+
+                {(editingSlide.type === 'image' || editingSlide.type === 'pdf') && (
+                  <div>
+                    <label className="block text-slate-300 font-medium mb-1">Dopasowanie</label>
+                    <select
+                      value={editingSlide.fitMode || 'contain'}
+                      onChange={(e) =>
+                        setEditingSlide({ ...editingSlide, fitMode: e.target.value as TvSlideFitMode })
+                      }
+                      className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-slate-100"
+                    >
+                      <option value="contain">Dopasuj w całości (contain)</option>
+                      <option value="cover">Wypełnij ekran (cover)</option>
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              {editingSlide.type === 'url' && (
+                <div>
+                  <label className="block text-slate-300 font-medium mb-1">Adres URL</label>
+                  <input
+                    type="url"
+                    required
+                    value={editingSlide.url || ''}
+                    onChange={(e) => setEditingSlide({ ...editingSlide, url: e.target.value })}
+                    className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-amber-200 font-mono"
+                  />
+                </div>
+              )}
+
+              {editingSlide.type === 'announcement' && (
+                <>
+                  <div>
+                    <label className="block text-slate-300 font-medium mb-1">Nagłówek komunikatu</label>
+                    <input
+                      type="text"
+                      maxLength={160}
+                      value={editingSlide.textTitle || ''}
+                      onChange={(e) => setEditingSlide({ ...editingSlide, textTitle: e.target.value })}
+                      className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-300 font-medium mb-1">Treść ogłoszenia</label>
+                    <textarea
+                      rows={3}
+                      maxLength={1200}
+                      value={editingSlide.textBody || ''}
+                      onChange={(e) => setEditingSlide({ ...editingSlide, textBody: e.target.value })}
+                      className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-300 font-medium mb-1">Motyw kolorystyczny</label>
+                    <select
+                      value={editingSlide.textTheme || 'amber'}
+                      onChange={(e) =>
+                        setEditingSlide({
+                          ...editingSlide,
+                          textTheme: e.target.value as TvAnnouncementTheme,
+                        })
+                      }
+                      className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-slate-100"
+                    >
+                      {ANNOUNCEMENT_THEMES.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-slate-300 font-medium mb-1">Początek publikacji</label>
+                  <input
+                    type="datetime-local"
+                    value={editingSlide.publishStart || ''}
+                    onChange={(e) =>
+                      setEditingSlide({ ...editingSlide, publishStart: e.target.value || null })
+                    }
+                    className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-700 rounded-lg text-slate-100 font-mono text-[11px]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-300 font-medium mb-1">Koniec publikacji</label>
+                  <input
+                    type="datetime-local"
+                    value={editingSlide.publishEnd || ''}
+                    onChange={(e) =>
+                      setEditingSlide({ ...editingSlide, publishEnd: e.target.value || null })
+                    }
+                    className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-700 rounded-lg text-slate-100 font-mono text-[11px]"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setEditingSlide(null)}
+                  className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
+                >
+                  Anuluj
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  <span>Zapisz zmiany slajdu</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Live Slide Preview Modal */}
+      {previewSlide && (
+        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-4xl max-h-[92dvh] flex flex-col bg-slate-900 border border-slate-700 rounded-xl overflow-hidden shadow-2xl">
+            <div className="px-4 py-3 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 text-white font-semibold">
+                <Eye className="w-4 h-4 text-amber-400" />
+                <span>Podgląd slajdu: {previewSlide.title}</span>
+                {previewSlide.type === 'pdf' && (
+                  <span className="font-mono text-amber-300">
+                    (Strona {previewPdfPage}/{previewSlide.pageCount || 1})
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                {previewSlide.type === 'pdf' && (previewSlide.pageCount || 1) > 1 && (
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={previewPdfPage <= 1}
+                      onClick={() => setPreviewPdfPage((p) => Math.max(1, p - 1))}
+                      className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 cursor-pointer"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={previewPdfPage >= (previewSlide.pageCount || 1)}
+                      onClick={() =>
+                        setPreviewPdfPage((p) => Math.min(previewSlide.pageCount || 1, p + 1))
+                      }
+                      className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 cursor-pointer"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                  </div>
+                )}
+
+                {previewSlide.type === 'url' && previewSlide.url && isSafeHttpUrl(previewSlide.url) && (
+                  <a
+                    href={previewSlide.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Otwórz w nowej karcie</span>
+                  </a>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setPreviewSlide(null)}
+                  className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            <div
+              className={`relative bg-slate-950 h-[62dvh] min-h-[280px] flex items-center justify-center overflow-hidden ${
+                previewSlide.fitMode === 'cover' &&
+                (previewSlide.type === 'image' || previewSlide.type === 'pdf')
+                  ? ''
+                  : 'p-3'
+              }`}
+            >
+              {previewSlide.type === 'image' && previewSlide.mediaUrl && (
+                <img
+                  src={previewSlide.mediaUrl}
+                  alt={previewSlide.title}
+                  referrerPolicy="no-referrer"
+                  className={`w-full h-full ${
+                    previewSlide.fitMode === 'cover' ? 'object-cover' : 'object-contain'
+                  }`}
+                />
+              )}
+
+              {previewSlide.type === 'pdf' && previewSlide.mediaUrl && (
+                <PdfSlideCanvas
+                  url={previewSlide.mediaUrl}
+                  pageNumber={previewPdfPage}
+                  fitMode={previewSlide.fitMode}
+                />
+              )}
+
+              {previewSlide.type === 'url' && previewSlide.url && isSafeHttpUrl(previewSlide.url) && (
+                <iframe
+                  src={previewSlide.url}
+                  title={previewSlide.title}
+                  sandbox="allow-scripts allow-same-origin allow-forms allow-presentation"
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full border-0 bg-white rounded"
+                />
+              )}
+
+              {previewSlide.type === 'announcement' && (
+                <div
+                  className={`w-full h-full max-h-full overflow-y-auto rounded-xl border p-6 sm:p-8 flex flex-col items-center justify-center text-center space-y-4 ${
+                    (ANNOUNCEMENT_THEMES.find((t) => t.id === previewSlide.textTheme) ||
+                      ANNOUNCEMENT_THEMES[0]
+                    ).bg
+                  } ${
+                    (ANNOUNCEMENT_THEMES.find((t) => t.id === previewSlide.textTheme) ||
+                      ANNOUNCEMENT_THEMES[0]
+                    ).border
+                  }`}
+                >
+                  <Megaphone
+                    className={`w-10 h-10 shrink-0 ${
+                      (ANNOUNCEMENT_THEMES.find((t) => t.id === previewSlide.textTheme) ||
+                        ANNOUNCEMENT_THEMES[0]
+                      ).accent
+                    }`}
+                  />
+                  <h4 className="text-xl sm:text-3xl font-extrabold text-white max-w-2xl text-balance">
+                    {previewSlide.textTitle || previewSlide.title}
+                  </h4>
+                  {previewSlide.textBody && (
+                    <p className="text-sm sm:text-lg text-slate-200 max-w-2xl whitespace-pre-wrap leading-relaxed">
+                      {previewSlide.textBody}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

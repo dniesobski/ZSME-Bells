@@ -10,6 +10,7 @@ import { TerminalView } from './components/TerminalView';
 import { LogsView } from './components/LogsView';
 import { RadioView } from './components/RadioView';
 import { TvDisplayView } from './components/TvDisplayView';
+import { TvShowView } from './components/TvShowView';
 import { LoginView } from './components/LoginView';
 import { AccountView } from './components/AccountView';
 import { ManualBellModal } from './components/ManualBellModal';
@@ -231,6 +232,7 @@ export default function App() {
       sounds: 'sounds_manage',
       calendar: 'calendar_edit',
       volume: 'volume_edit',
+      tvshow: 'tv_show_edit',
       debian: 'debian_view',
       terminal: 'terminal_access',
       logs: 'logs_view',
@@ -624,7 +626,7 @@ export default function App() {
   if (authLoading) {
     return (
       <div className="min-h-screen bg-slate-950 text-slate-300 flex items-center justify-center text-xs font-mono">
-        Sprawdzanie sesji HarmoniaBell...
+        Sprawdzanie sesji ZSMEBellController...
       </div>
     );
   }
@@ -647,6 +649,7 @@ export default function App() {
   const canSounds = hasPermission(auth, 'sounds_manage');
   const canCalendar = hasPermission(auth, 'calendar_edit');
   const canVolume = hasPermission(auth, 'volume_edit');
+  const canTvShow = hasPermission(auth, 'tv_show_edit') || canVolume;
   const canDebian = hasPermission(auth, 'debian_view');
   const canTerminal = hasPermission(auth, 'terminal_access');
   const canLogs = hasPermission(auth, 'logs_view');
@@ -807,6 +810,19 @@ export default function App() {
               onSaveConfig={handleSaveConfig}
               onTestSpeaker={handleTestSpeaker}
               onControlAmplifier={handleControlAmplifier}
+              onOpenTvShowTab={canTvShow ? () => handleTabChange('tvshow') : undefined}
+            />
+          ) : (
+            noAccessCard
+          ))}
+
+        {activeTab === 'tvshow' &&
+          (canTvShow ? (
+            <TvShowView
+              config={config}
+              status={status}
+              onSaveConfig={handleSaveConfig}
+              onOpenTvMode={() => handleTabChange('tv')}
             />
           ) : (
             noAccessCard
@@ -865,7 +881,7 @@ export default function App() {
       <footer className="mt-auto border-t border-slate-800 py-5 text-xs text-slate-400">
         <div className="w-full max-w-[1720px] mx-auto px-3 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-2.5 text-center sm:text-left">
           <div className="flex flex-wrap items-center justify-center sm:justify-start gap-x-2 gap-y-1">
-            <span className="font-semibold text-slate-300">HarmoniaBell</span>
+            <span className="font-semibold text-slate-300">ZSMEBellController</span>
             <span>·</span>
             <span>System Bezstresowych Dzwonków Szkolnych dla Linux Debian 13</span>
           </div>

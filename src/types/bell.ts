@@ -166,9 +166,65 @@ export interface AppConfig {
   amplifierSchedule?: AmplifierRule[];
   // Personalizacja publicznego ekranu TV
   tvDisplay?: TvDisplayConfig;
+  // Pokaz slajdów na ekranie TV (zdjęcia, PDF, URL, komunikaty)
+  tvSlideshow?: TvSlideshowConfig;
   // Katalog internetowy dzwonków i losowanie dzienne
   remoteBellsUrl?: string;
   bellRandomizer?: BellRandomizerConfig;
+}
+
+export type TvSlideType = 'image' | 'pdf' | 'url' | 'announcement';
+export type TvDisplayMode = 'bells_only' | 'interleaved' | 'slides_with_bar' | 'slides_only';
+export type TvShowDuring = 'always' | 'breaks_only' | 'outside_lessons';
+export type TvSlideFitMode = 'contain' | 'cover';
+export type TvAnnouncementTheme = 'amber' | 'emerald' | 'sky' | 'rose' | 'slate';
+
+export interface TvSlideItem {
+  id: string;
+  title: string;
+  type: TvSlideType;
+  enabled: boolean;
+  durationSeconds: number; // Dla PDF: czas jednej strony (łącznie = durationSeconds * pageCount)
+  publishStart?: string | null; // YYYY-MM-DDTHH:mm (opcjonalnie)
+  publishEnd?: string | null; // YYYY-MM-DDTHH:mm (opcjonalnie)
+  mediaFilename?: string;
+  mediaUrl?: string;
+  pageCount?: number; // Dla PDF
+  url?: string; // Dla type === 'url'
+  fitMode?: TvSlideFitMode;
+  textTitle?: string; // Dla type === 'announcement'
+  textBody?: string;
+  textTheme?: TvAnnouncementTheme;
+  createdAt?: string;
+}
+
+export interface TvSlideshowConfig {
+  enabled: boolean;
+  displayMode: TvDisplayMode;
+  bellsDurationSeconds: number;
+  showDuring: TvShowDuring;
+  showClockBarOnSlides: boolean;
+  showSlideProgress: boolean;
+  transition: 'fade' | 'none';
+  pinnedSlideId?: string | null;
+  updatedAt?: string;
+  slides: TvSlideItem[];
+}
+
+export type TvDateFormat = 'full' | 'short' | 'numeric';
+export type TvSlideBarPosition = 'bottom' | 'top';
+export type TvSlideBarScale = 'compact' | 'normal' | 'large';
+export type TvWeatherIconType = 'sun' | 'partly_cloudy' | 'cloud' | 'fog' | 'rain' | 'snow' | 'storm';
+
+export interface TvWeatherData {
+  city: string;
+  temperatureC: number;
+  apparentTemperatureC?: number;
+  weatherCode: number;
+  iconType: TvWeatherIconType;
+  conditionLabel: string;
+  windSpeedKmh?: number;
+  updatedAt: string;
 }
 
 export interface TvDisplayConfig {
@@ -181,11 +237,27 @@ export interface TvDisplayConfig {
   announcementText: string;
   showHeader: boolean;
   showDate: boolean;
+  dateFormat?: TvDateFormat;
   showClockSeconds: boolean;
   showProgressBar: boolean;
   showNextBellBlock: boolean;
   showRadioBlock: boolean;
   showScheduleStrip: boolean;
+  // Kompaktowy pasek pod slajdami
+  slideBarPosition?: TvSlideBarPosition;
+  slideBarScale?: TvSlideBarScale;
+  slideBarShowSchoolName?: boolean;
+  slideBarShowDate?: boolean;
+  slideBarShowClock?: boolean;
+  slideBarShowBellStatus?: boolean;
+  slideBarShowWeather?: boolean;
+  slideBarCustomText?: string;
+  // Pogoda na ekranie TV (Open-Meteo)
+  weatherEnabled?: boolean;
+  weatherCity?: string;
+  weatherLatitude?: number | null;
+  weatherLongitude?: number | null;
+  weatherShowWind?: boolean;
   backgroundColor: string;
   panelColor: string;
   textColor: string;
@@ -296,6 +368,7 @@ export type PermissionKey =
   | 'sounds_manage'
   | 'calendar_edit'
   | 'volume_edit'
+  | 'tv_show_edit'
   | 'logs_view'
   | 'debian_view'
   | 'terminal_access'
@@ -353,6 +426,9 @@ export interface TvPublicData {
   radioStations: Pick<RadioStation, 'id' | 'name' | 'genre'>[];
   defaultRadioStationId: string;
   tvDisplay?: TvDisplayConfig;
+  tvSlideshow?: TvSlideshowConfig;
+  weather?: TvWeatherData | null;
+  serverTime?: string;
 }
 
 export interface DebianGitConfig {

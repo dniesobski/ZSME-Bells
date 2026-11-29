@@ -32,6 +32,7 @@ export const TopBar: React.FC<TopBarProps> = ({
     { id: 'sounds', label: 'Melodie', requiredPerm: 'sounds_manage' },
     { id: 'calendar', label: 'Kalendarz', requiredPerm: 'calendar_edit' },
     { id: 'volume', label: 'Ustawienia', requiredPerm: 'volume_edit' },
+    { id: 'tvshow', label: 'Pokaz TV', requiredPerm: 'tv_show_edit' },
     { id: 'tv', label: 'Ekran TV' },
     { id: 'debian', label: 'Debian 13', requiredPerm: 'debian_view' },
     { id: 'terminal', label: 'Terminal', requiredPerm: 'terminal_access' },
@@ -62,7 +63,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               }}
               className="text-sm sm:text-base font-bold tracking-tight text-white whitespace-nowrap shrink-0 hover:text-amber-400 transition-colors"
             >
-              HarmoniaBell{' '}
+              ZSMEBellController{' '}
               <span className="hidden sm:inline font-mono text-xs font-normal text-slate-400 ml-1">
                 Debian 13
               </span>

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bell,
   Clock,
@@ -12,9 +12,29 @@ import {
   VolumeX,
   Moon,
   Megaphone,
+  ChevronLeft,
+  ChevronRight,
+  Pause,
+  Play,
+  Pin,
+  Wind,
 } from 'lucide-react';
-import { AppConfig, SystemStatus, TvDisplayConfig, TvPublicData } from '../types/bell';
-import { DEFAULT_TV_DISPLAY_CONFIG } from '../data/defaultConfig';
+import {
+  AppConfig,
+  SystemStatus,
+  TvAnnouncementTheme,
+  TvDisplayConfig,
+  TvPublicData,
+  TvSlideItem,
+} from '../types/bell';
+import { DEFAULT_TV_DISPLAY_CONFIG, DEFAULT_TV_SLIDESHOW_CONFIG } from '../data/defaultConfig';
+import {
+  buildTvPlaylist,
+  formatLocalDateTimeInput,
+  isSafeHttpUrl,
+} from '../utils/tvSlideshow';
+import { formatTvDate, TvWeatherIcon } from '../utils/tvFormatters';
+import { PdfSlideCanvas } from './PdfSlideCanvas';
 
 interface TvDisplayViewProps {
   status: SystemStatus | null;
@@ -31,6 +51,37 @@ function hexToRgba(hex: string, alpha: number): string {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
+const SLIDE_THEME_STYLES: Record<
+  TvAnnouncementTheme,
+  { bg: string; border: string; accent: string }
+> = {
+  amber: {
+    bg: 'rgba(245, 158, 11, 0.14)',
+    border: 'rgba(245, 158, 11, 0.55)',
+    accent: '#fbbf24',
+  },
+  emerald: {
+    bg: 'rgba(16, 185, 129, 0.14)',
+    border: 'rgba(16, 185, 129, 0.55)',
+    accent: '#34d399',
+  },
+  sky: {
+    bg: 'rgba(56, 189, 248, 0.14)',
+    border: 'rgba(56, 189, 248, 0.55)',
+    accent: '#38bdf8',
+  },
+  rose: {
+    bg: 'rgba(244, 63, 94, 0.15)',
+    border: 'rgba(244, 63, 94, 0.6)',
+    accent: '#fb7185',
+  },
+  slate: {
+    bg: 'rgba(148, 163, 184, 0.12)',
+    border: 'rgba(148, 163, 184, 0.4)',
+    accent: '#e2e8f0',
+  },
+};
+
 export const TvDisplayView: React.FC<TvDisplayViewProps> = ({
   status,
   config,
@@ -42,11 +93,21 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({
   const [fallbackTime, setFallbackTime] = useState<string>(() =>
     new Date().toLocaleTimeString('pl-PL', { hour12: false })
   );
+  const [minuteKey, setMinuteKey] = useState<string>(() => formatLocalDateTimeInput(new Date()));
 
-  // Fallback clock tick if status is briefly unavailable
+  // Slideshow player state
+  const [activeIndex, setActiveIndex] = useState<number>(0);
+  const [elapsedSec, setElapsedSec] = useState<number>(0);
+  const [isPaused, setIsPaused] = useState<boolean>(false);
+  const slideStartAtRef = useRef<number>(Date.now());
+
+  // Fallback clock tick & minute schedule bucket
   useEffect(() => {
     const t = setInterval(() => {
-      setFallbackTime(new Date().toLocaleTimeString('pl-PL', { hour12: false }));
+      const now = new Date();
+      setFallbackTime(now.toLocaleTimeString('pl-PL', { hour12: false }));
+      const nextMinuteKey = formatLocalDateTimeInput(now);
+      setMinuteKey((prev) => (prev === nextMinuteKey ? prev : nextMinuteKey));
     }, 1000);
     return () => clearInterval(t);
   }, []);
@@ -150,6 +211,109 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({
     ...(tvData?.tvDisplay || {}),
   };
 
+  const tvSlideshow = useMemo(
+    () => ({
+      ...DEFAULT_TV_SLIDESHOW_CONFIG,
+      ...(config.tvSlideshow || {}),
+      ...(tvData?.tvSlideshow || {}),
+      slides: Array.isArray(tvData?.tvSlideshow?.slides)
+        ? tvData.tvSlideshow.slides
+        : Array.isArray(config.tvSlideshow?.slides)
+        ? config.tvSlideshow.slides
+        : [],
+    }),
+    [config.tvSlideshow, tvData?.tvSlideshow]
+  );
+
+  const periodType = status?.currentPeriod.type || 'before_school';
+
+  // Build active virtual playlist (including multi-page PDF expansion + optional bells slot)
+  const playlist = useMemo(() => {
+    const evalNow = status?.serverTime ? new Date(status.serverTime) : new Date();
+    return buildTvPlaylist(tvSlideshow, periodType, evalNow);
+    // minuteKey ensures time-window start/expiration transitions are checked every minute
+  }, [tvSlideshow, periodType, minuteKey, status?.serverTime ? Math.floor(new Date(status.serverTime).getTime() / 60000) : 0]);
+
+  const playlistSignature = useMemo(
+    () =>
+      playlist.items
+        .map((i) => `${i.key}:${i.durationSeconds}`)
+        .join('|'),
+    [playlist.items]
+  );
+
+  // Reset index cleanly when playlist structure changes
+  useEffect(() => {
+    setActiveIndex(0);
+    setElapsedSec(0);
+    slideStartAtRef.current = Date.now();
+  }, [playlistSignature]);
+
+  // Preload next image slide to eliminate flicker
+  useEffect(() => {
+    if (playlist.items.length < 2) return;
+    const nextIdx = (activeIndex + 1) % playlist.items.length;
+    const nextItem = playlist.items[nextIdx];
+    if (nextItem?.kind === 'slide' && nextItem.slide?.type === 'image' && nextItem.slide.mediaUrl) {
+      const img = new Image();
+      img.src = nextItem.slide.mediaUrl;
+    }
+  }, [activeIndex, playlist.items]);
+
+  const playlistItemsRef = useRef(playlist.items);
+  playlistItemsRef.current = playlist.items;
+
+  // Slide advancement timer
+  useEffect(() => {
+    const items = playlistItemsRef.current;
+    if (items.length === 0 || isPaused) return;
+    const safeIdx = activeIndex % items.length;
+    const currentItem = items[safeIdx];
+    if (!currentItem) return;
+
+    const timer = setInterval(() => {
+      const latestItems = playlistItemsRef.current;
+      if (latestItems.length === 0) return;
+      const latestItem = latestItems[activeIndex % latestItems.length];
+      if (!latestItem) return;
+      const nowMs = Date.now();
+      const elapsed = (nowMs - slideStartAtRef.current) / 1000;
+      if (elapsed >= latestItem.durationSeconds) {
+        slideStartAtRef.current = nowMs;
+        setElapsedSec(0);
+        if (latestItems.length > 1) {
+          setActiveIndex((prev) => (prev + 1) % latestItems.length);
+        }
+      } else {
+        setElapsedSec(elapsed);
+      }
+    }, 250);
+
+    return () => clearInterval(timer);
+  }, [activeIndex, playlistSignature, isPaused]);
+
+  const currentVirtualItem =
+    playlist.items.length > 0 ? playlist.items[activeIndex % playlist.items.length] : null;
+
+  const isShowingSlide =
+    Boolean(currentVirtualItem) && currentVirtualItem?.kind === 'slide' && Boolean(currentVirtualItem.slide);
+
+  const handleStepSlide = (delta: -1 | 1) => {
+    if (playlist.items.length === 0) return;
+    slideStartAtRef.current = Date.now();
+    setElapsedSec(0);
+    setActiveIndex((prev) => (prev + delta + playlist.items.length) % playlist.items.length);
+  };
+
+  const handleTogglePause = () => {
+    setIsPaused((prev) => {
+      if (prev) {
+        slideStartAtRef.current = Date.now() - elapsedSec * 1000;
+      }
+      return !prev;
+    });
+  };
+
   const activeProfile =
     tvData?.activeProfile ||
     config.schedules.find((s) => s.id === (status?.activeProfileId || config.activeProfileId)) ||
@@ -168,17 +332,11 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({
 
   const rawTime = status?.currentTimeStr || fallbackTime;
   const displayTime = tvCfg.showClockSeconds ? rawTime : rawTime.slice(0, 5);
-  const periodType = status?.currentPeriod.type || 'before_school';
   const nowHHMM = rawTime.slice(0, 5);
+  const weather = tvCfg.weatherEnabled ? tvData?.weather || null : null;
 
-  const todayFormatted = new Date().toLocaleDateString('pl-PL', {
-    weekday: 'long',
-    day: 'numeric',
-    month: 'long',
-    year: 'numeric',
-  });
+  const todayFormatted = formatTvDate(new Date(), tvCfg.dateFormat || 'full');
 
-  // Determine hero visual state with custom theme colors
   const getStatePresentation = () => {
     if (status?.isMuted) {
       const color = '#f43f5e';
@@ -263,6 +421,374 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({
   const hasRightColumn = tvCfg.showNextBellBlock || tvCfg.showRadioBlock;
   const subtleBorder = hexToRgba(tvCfg.textColor, 0.12);
 
+  const floatingControls = (
+    <div
+      className={`fixed top-3 right-3 sm:top-4 sm:right-4 max-w-[calc(100vw-1.5rem)] z-50 flex flex-wrap justify-end items-center gap-2 transition-opacity duration-300 ${
+        controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
+      }`}
+    >
+      {playlist.items.length > 0 && (
+        <div className="flex items-center gap-1 bg-slate-900/90 border border-slate-700 rounded-lg p-1 shadow-lg">
+          <button
+            type="button"
+            onClick={() => handleStepSlide(-1)}
+            title="Poprzedni slajd"
+            className="p-1.5 rounded hover:bg-slate-800 text-slate-200 cursor-pointer"
+          >
+            <ChevronLeft className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={handleTogglePause}
+            title={isPaused ? 'Wznów pokaz' : 'Wstrzymaj pokaz'}
+            className="p-1.5 rounded hover:bg-slate-800 text-amber-300 cursor-pointer"
+          >
+            {isPaused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
+          </button>
+          <button
+            type="button"
+            onClick={() => handleStepSlide(1)}
+            title="Następny slajd"
+            className="p-1.5 rounded hover:bg-slate-800 text-slate-200 cursor-pointer"
+          >
+            <ChevronRight className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      <button
+        type="button"
+        onClick={toggleFullscreen}
+        className="px-3 py-2 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 flex items-center gap-1.5 shadow-lg cursor-pointer whitespace-nowrap"
+      >
+        {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+        <span>{isFullscreen ? 'Wyjdź z pełnego ekranu' : 'Pełny ekran'}</span>
+      </button>
+
+      <button
+        type="button"
+        onClick={handleExit}
+        className="px-3 py-2 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-slate-700 text-xs font-medium text-amber-300 flex items-center gap-1.5 shadow-lg cursor-pointer whitespace-nowrap"
+      >
+        <ArrowLeft className="w-3.5 h-3.5" />
+        <span>Powrót do panelu</span>
+      </button>
+    </div>
+  );
+
+  // ==================== SLIDE STAGE RENDERER ====================
+  if (isShowingSlide && currentVirtualItem?.slide) {
+    const activeSlide: TvSlideItem = currentVirtualItem.slide;
+    const showClockBar =
+      tvSlideshow.showClockBarOnSlides && tvSlideshow.displayMode !== 'slides_only';
+    const progressPct = Math.min(
+      100,
+      Math.max(0, (elapsedSec / Math.max(1, currentVirtualItem.durationSeconds)) * 100)
+    );
+    const totalSlidesOnly = playlist.items.filter((i) => i.kind === 'slide').length;
+    const currentSlideOrdinal =
+      playlist.items
+        .slice(0, (activeIndex % playlist.items.length) + 1)
+        .filter((i) => i.kind === 'slide').length || 1;
+    const themeStyle = SLIDE_THEME_STYLES[activeSlide.textTheme || 'amber'];
+    const barPos = tvCfg.slideBarPosition === 'top' ? 'top' : 'bottom';
+    const barScale = tvCfg.slideBarScale || 'normal';
+    const barShowClock = tvCfg.slideBarShowClock !== false;
+    const barShowDate = tvCfg.slideBarShowDate !== false;
+    const barShowSchool = tvCfg.slideBarShowSchoolName !== false;
+    const barShowBells = tvCfg.slideBarShowBellStatus !== false;
+    const barShowWeather = tvCfg.slideBarShowWeather !== false && Boolean(weather);
+    const barCustomText = (tvCfg.slideBarCustomText || '').trim();
+    const hasSlideBarContent =
+      barShowClock || barShowDate || barShowSchool || barShowBells || barShowWeather || Boolean(barCustomText);
+
+    const barPaddingClass =
+      barScale === 'compact'
+        ? 'px-3 sm:px-5 py-1.5 sm:py-2'
+        : barScale === 'large'
+        ? 'px-4 sm:px-7 py-3 sm:py-4'
+        : 'px-4 sm:px-6 py-2.5 sm:py-3';
+    const barClockClass =
+      barScale === 'compact'
+        ? 'text-lg sm:text-2xl'
+        : barScale === 'large'
+        ? 'text-2xl sm:text-4xl'
+        : 'text-xl sm:text-3xl';
+    const barTextClass =
+      barScale === 'compact'
+        ? 'text-[11px] sm:text-xs'
+        : barScale === 'large'
+        ? 'text-sm sm:text-base'
+        : 'text-xs sm:text-sm';
+
+    const compactSlideBarElement =
+      showClockBar && hasSlideBarContent ? (
+        <div
+          className={`shrink-0 ${barPaddingClass} ${
+            barPos === 'top' ? 'border-b' : 'border-t'
+          } flex flex-wrap items-center justify-between gap-x-4 gap-y-2`}
+          style={{
+            backgroundColor: tvCfg.panelColor,
+            borderColor: subtleBorder,
+          }}
+        >
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 min-w-0">
+            {barShowClock && (
+              <div
+                className={`${barClockClass} font-extrabold font-mono tabular-nums tracking-tight leading-none`}
+                style={{ color: tvCfg.textColor }}
+              >
+                {displayTime}
+              </div>
+            )}
+
+            {(barShowSchool || barShowDate) && (
+              <div className={`${barTextClass} flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0`}>
+                {barShowSchool && (
+                  <span className="font-bold truncate max-w-[260px] sm:max-w-sm" style={{ color: tvCfg.accentColor }}>
+                    {schoolTitle}
+                  </span>
+                )}
+                {barShowSchool && barShowDate && (
+                  <span aria-hidden="true" style={{ color: tvCfg.mutedTextColor }}>
+                    ·
+                  </span>
+                )}
+                {barShowDate && (
+                  <span className="font-medium capitalize" style={{ color: tvCfg.mutedTextColor }}>
+                    {todayFormatted}
+                  </span>
+                )}
+              </div>
+            )}
+
+            {barShowBells && (
+              <div className={`flex items-center gap-2 ${barTextClass} min-w-0`}>
+                <StateIcon className="w-4 h-4 shrink-0" style={{ color: stateInfo.accent }} />
+                <span className="font-bold uppercase tracking-wider" style={{ color: stateInfo.accent }}>
+                  {stateInfo.badge}
+                </span>
+                <span aria-hidden="true" style={{ color: tvCfg.mutedTextColor }}>
+                  ·
+                </span>
+                <span className="font-semibold truncate" style={{ color: tvCfg.textColor }}>
+                  {stateInfo.headline}
+                </span>
+                {status &&
+                  status.currentPeriod.remainingSeconds > 0 &&
+                  !status.isHoliday &&
+                  !status.isWeekend && (
+                    <span className="font-mono tabular-nums hidden md:inline" style={{ color: tvCfg.mutedTextColor }}>
+                      (pozostało {formatCountdownCompact(status.currentPeriod.remainingSeconds)})
+                    </span>
+                  )}
+              </div>
+            )}
+
+            {barCustomText && (
+              <div
+                className={`${barTextClass} font-medium flex items-center gap-1.5 px-2.5 py-0.5 rounded border`}
+                style={{
+                  backgroundColor: hexToRgba(tvCfg.accentColor, 0.12),
+                  borderColor: hexToRgba(tvCfg.accentColor, 0.35),
+                  color: tvCfg.textColor,
+                }}
+              >
+                <Megaphone className="w-3.5 h-3.5 shrink-0" style={{ color: tvCfg.accentColor }} />
+                <span className="truncate max-w-md">{barCustomText}</span>
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 shrink-0">
+            {barShowWeather && weather && (
+              <div
+                className={`flex items-center gap-2 ${barTextClass} font-mono tabular-nums`}
+                style={{ color: tvCfg.textColor }}
+              >
+                <TvWeatherIcon type={weather.iconType} className="w-4 h-4 sm:w-5 sm:h-5 shrink-0" />
+                <span className="font-bold">{Math.round(weather.temperatureC)}°C</span>
+                <span className="font-sans text-xs hidden sm:inline" style={{ color: tvCfg.mutedTextColor }}>
+                  {weather.city} · {weather.conditionLabel}
+                </span>
+              </div>
+            )}
+
+            {barShowBells && status?.nextBell && !status.isHoliday && !status.isWeekend && (
+              <div className={`flex items-center gap-2 ${barTextClass} font-mono tabular-nums shrink-0`}>
+                <Bell className="w-4 h-4 shrink-0" style={{ color: tvCfg.accentColor }} />
+                <span style={{ color: tvCfg.mutedTextColor }}>
+                  Następny dzwonek <strong style={{ color: tvCfg.textColor }}>{status.nextBell.timeStr}</strong>
+                </span>
+                <span
+                  className="font-bold"
+                  style={{ color: tvCfg.breakColor }}
+                >
+                  za {formatCountdownCompact(status.nextBell.secondsRemaining)}
+                </span>
+              </div>
+            )}
+          </div>
+        </div>
+      ) : null;
+
+    return (
+      <div
+        className="h-dvh w-full flex flex-col justify-between select-none relative overflow-hidden"
+        style={{
+          backgroundColor: tvCfg.backgroundColor,
+          color: tvCfg.textColor,
+        }}
+      >
+        {floatingControls}
+
+        {barPos === 'top' && compactSlideBarElement}
+
+        {/* Main Slide Viewport */}
+        <div
+          key={currentVirtualItem.key}
+          className={`flex-1 min-h-0 w-full relative flex items-center justify-center overflow-hidden ${
+            tvSlideshow.transition === 'fade' ? 'animate-tv-fade' : ''
+          }`}
+        >
+          {activeSlide.type === 'image' && activeSlide.mediaUrl && (
+            <div
+              className={`w-full h-full flex items-center justify-center ${
+                activeSlide.fitMode === 'cover' ? '' : 'p-2 sm:p-4'
+              }`}
+            >
+              <img
+                src={activeSlide.mediaUrl}
+                alt={activeSlide.title}
+                referrerPolicy="no-referrer"
+                className={`w-full h-full ${
+                  activeSlide.fitMode === 'cover' ? 'object-cover' : 'object-contain'
+                }`}
+              />
+            </div>
+          )}
+
+          {activeSlide.type === 'pdf' && activeSlide.mediaUrl && (
+            <div
+              className={`w-full h-full ${
+                activeSlide.fitMode === 'cover' ? '' : 'p-2 sm:p-4'
+              }`}
+            >
+              <PdfSlideCanvas
+                url={activeSlide.mediaUrl}
+                pageNumber={currentVirtualItem.pageNumber || 1}
+                fitMode={activeSlide.fitMode || 'contain'}
+              />
+            </div>
+          )}
+
+          {activeSlide.type === 'url' && activeSlide.url && isSafeHttpUrl(activeSlide.url) && (
+            <iframe
+              src={activeSlide.url}
+              title={activeSlide.title}
+              sandbox="allow-scripts allow-same-origin allow-forms allow-presentation"
+              referrerPolicy="no-referrer"
+              className="w-full h-full border-0 bg-white"
+            />
+          )}
+
+          {activeSlide.type === 'announcement' && (
+            <div className="w-full h-full p-4 sm:p-8 lg:p-[clamp(1.25rem,3.5vh,3rem)] flex items-center justify-center overflow-hidden">
+              <div
+                className="w-full max-w-5xl max-h-full overflow-y-auto rounded-3xl border p-5 sm:p-10 lg:p-[clamp(1.5rem,4vh,3.5rem)] flex flex-col items-center justify-center text-center space-y-4 sm:space-y-6 shadow-2xl"
+                style={{
+                  backgroundColor: themeStyle.bg,
+                  borderColor: themeStyle.border,
+                }}
+              >
+                <div
+                  className="w-12 h-12 sm:w-16 sm:h-16 lg:w-20 lg:h-20 shrink-0 rounded-2xl border flex items-center justify-center"
+                  style={{
+                    backgroundColor: hexToRgba(themeStyle.accent, 0.14),
+                    borderColor: hexToRgba(themeStyle.accent, 0.4),
+                    color: themeStyle.accent,
+                  }}
+                >
+                  <Megaphone className="w-6 h-6 sm:w-8 sm:h-8 lg:w-10 lg:h-10" />
+                </div>
+
+                <h2
+                  className="text-[clamp(1.35rem,min(4vw,5.5vh),3.5rem)] font-extrabold tracking-tight leading-tight text-balance max-w-4xl"
+                  style={{ color: tvCfg.textColor }}
+                >
+                  {activeSlide.textTitle || activeSlide.title}
+                </h2>
+
+                {activeSlide.textBody && (
+                  <p
+                    className="text-[clamp(0.95rem,min(2vw,3vh),1.75rem)] leading-relaxed whitespace-pre-wrap max-w-3xl"
+                    style={{ color: hexToRgba(tvCfg.textColor, 0.9) }}
+                  >
+                    {activeSlide.textBody}
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Subtle Top-Left Slide / PDF Page Indicator */}
+          {tvSlideshow.showSlideProgress && (
+            <div
+              className="absolute top-3 left-3 sm:top-4 sm:left-4 z-20 px-3 py-1.5 rounded-lg border backdrop-blur-md text-xs font-mono tabular-nums flex items-center gap-2 pointer-events-none"
+              style={{
+                backgroundColor: hexToRgba(tvCfg.panelColor, 0.82),
+                borderColor: subtleBorder,
+                color: tvCfg.textColor,
+              }}
+            >
+              {playlist.pinnedActive && (
+                <Pin className="w-3.5 h-3.5 shrink-0" style={{ color: tvCfg.accentColor }} />
+              )}
+              <span className="font-sans font-semibold max-w-[200px] sm:max-w-xs truncate">
+                {activeSlide.title}
+              </span>
+              {activeSlide.type === 'pdf' && (currentVirtualItem.totalPages || 1) > 1 && (
+                <span style={{ color: tvCfg.accentColor }}>
+                  str. {currentVirtualItem.pageNumber}/{currentVirtualItem.totalPages}
+                </span>
+              )}
+              {totalSlidesOnly > 1 && (
+                <span style={{ color: tvCfg.mutedTextColor }}>
+                  · {currentSlideOrdinal}/{totalSlidesOnly}
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Optional Compact Bell & Clock Bar at Bottom of Slides */}
+        {barPos === 'bottom' && compactSlideBarElement}
+
+        {/* Thin Slide Progress Line */}
+        {tvSlideshow.showSlideProgress && (
+          <div
+            className="w-full h-1 shrink-0"
+            style={{ backgroundColor: hexToRgba(tvCfg.textColor, 0.1) }}
+          >
+            <div
+              className="h-full transition-all duration-200 ease-linear"
+              style={{
+                width: `${progressPct}%`,
+                backgroundColor: tvCfg.accentColor,
+              }}
+            />
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // ==================== CLASSIC BELL & SCHEDULE TV SCREEN ====================
+  const bellProgressPct =
+    currentVirtualItem?.kind === 'bells'
+      ? Math.min(100, Math.max(0, (elapsedSec / Math.max(1, currentVirtualItem.durationSeconds)) * 100))
+      : 0;
+
   return (
     <div
       className="min-h-dvh w-full flex flex-col justify-between p-3 sm:p-5 lg:p-[clamp(1rem,2.4vh,2.5rem)] gap-3 lg:gap-[clamp(0.75rem,1.6vh,1.5rem)] select-none relative overflow-x-clip transition-colors duration-300"
@@ -271,30 +797,7 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({
         color: tvCfg.textColor,
       }}
     >
-      {/* Subtle auto-hiding top-right kiosk controls */}
-      <div
-        className={`fixed top-3 right-3 sm:top-4 sm:right-4 max-w-[calc(100vw-1.5rem)] z-50 flex flex-wrap justify-end items-center gap-2 transition-opacity duration-300 ${
-          controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
-        }`}
-      >
-        <button
-          type="button"
-          onClick={toggleFullscreen}
-          className="px-3 py-2 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 flex items-center gap-1.5 shadow-lg cursor-pointer whitespace-nowrap"
-        >
-          {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
-          <span>{isFullscreen ? 'Wyjdź z pełnego ekranu' : 'Pełny ekran'}</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={handleExit}
-          className="px-3 py-2 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-slate-700 text-xs font-medium text-amber-300 flex items-center gap-1.5 shadow-lg cursor-pointer whitespace-nowrap"
-        >
-          <ArrowLeft className="w-3.5 h-3.5" />
-          <span>Powrót do panelu</span>
-        </button>
-      </div>
+      {floatingControls}
 
       {/* 1. TV Header Bar */}
       {tvCfg.showHeader && (
@@ -329,26 +832,58 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({
             </div>
           </div>
 
-          {tvCfg.showDate && (
-            <div className="flex items-center gap-3 text-left sm:text-right">
-              <div>
+          {(tvCfg.showDate || weather) && (
+            <div className="flex flex-wrap items-center gap-4 sm:gap-5 text-left sm:text-right">
+              {weather && (
                 <div
-                  className="text-[clamp(0.95rem,1.6vw,1.35rem)] font-semibold capitalize flex items-center gap-2 sm:justify-end"
-                  style={{ color: tvCfg.textColor }}
+                  className="px-3.5 py-2 rounded-xl border flex items-center gap-3"
+                  style={{
+                    backgroundColor: tvCfg.panelColor,
+                    borderColor: subtleBorder,
+                  }}
                 >
-                  <Calendar className="w-4 h-4 sm:w-5 sm:h-5 hidden sm:inline shrink-0" style={{ color: tvCfg.accentColor }} />
-                  <span>{todayFormatted}</span>
+                  <TvWeatherIcon type={weather.iconType} className="w-6 h-6 sm:w-7 sm:h-7 shrink-0" />
+                  <div className="text-left leading-tight">
+                    <div className="flex items-baseline gap-1.5 font-mono tabular-nums">
+                      <span className="text-lg sm:text-xl font-extrabold" style={{ color: tvCfg.textColor }}>
+                        {Math.round(weather.temperatureC)}°C
+                      </span>
+                      <span className="text-xs font-sans font-semibold" style={{ color: tvCfg.accentColor }}>
+                        {weather.city}
+                      </span>
+                    </div>
+                    <div className="text-[11px] flex items-center gap-2" style={{ color: tvCfg.mutedTextColor }}>
+                      <span>{weather.conditionLabel}</span>
+                      {tvCfg.weatherShowWind !== false && typeof weather.windSpeedKmh === 'number' && (
+                        <span className="flex items-center gap-0.5 font-mono">
+                          · <Wind className="w-3 h-3 inline" /> {weather.windSpeedKmh} km/h
+                        </span>
+                      )}
+                    </div>
+                  </div>
                 </div>
-                <div className="text-xs sm:text-sm font-mono" style={{ color: tvCfg.mutedTextColor }}>
-                  {status?.isHoliday
-                    ? `Dzień wolny: ${status.holidayName}`
-                    : status?.isWeekend
-                    ? 'Dzień bez zajęć'
-                    : status?.isMuted
-                    ? 'System wyciszony'
-                    : 'System dzwonków aktywny'}
+              )}
+
+              {tvCfg.showDate && (
+                <div>
+                  <div
+                    className="text-[clamp(0.95rem,1.6vw,1.35rem)] font-semibold capitalize flex items-center gap-2 sm:justify-end"
+                    style={{ color: tvCfg.textColor }}
+                  >
+                    <Calendar className="w-4 h-4 sm:w-5 sm:h-5 hidden sm:inline shrink-0" style={{ color: tvCfg.accentColor }} />
+                    <span>{todayFormatted}</span>
+                  </div>
+                  <div className="text-xs sm:text-sm font-mono" style={{ color: tvCfg.mutedTextColor }}>
+                    {status?.isHoliday
+                      ? `Dzień wolny: ${status.holidayName}`
+                      : status?.isWeekend
+                      ? 'Dzień bez zajęć'
+                      : status?.isMuted
+                      ? 'System wyciszony'
+                      : 'System dzwonków aktywny'}
+                  </div>
                 </div>
-              </div>
+              )}
             </div>
           )}
         </header>
@@ -684,7 +1219,39 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({
           </div>
         </footer>
       )}
+
+      {/* Subtle progress line & countdown at bottom when Bell Screen is interleaved with slides */}
+      {currentVirtualItem?.kind === 'bells' && tvSlideshow.showSlideProgress && (
+        <>
+          {playlist.items.length > 1 && (
+            <div
+              className="fixed bottom-2.5 right-3 sm:right-4 z-30 px-2.5 py-1 rounded-md border backdrop-blur-md text-[11px] font-mono tabular-nums pointer-events-none"
+              style={{
+                backgroundColor: hexToRgba(tvCfg.panelColor, 0.85),
+                borderColor: subtleBorder,
+                color: tvCfg.mutedTextColor,
+              }}
+            >
+              Ekran dzwonków · następny slajd za{' '}
+              <strong style={{ color: tvCfg.accentColor }}>
+                {Math.max(1, Math.ceil(currentVirtualItem.durationSeconds - elapsedSec))} s
+              </strong>
+            </div>
+          )}
+          <div
+            className="fixed bottom-0 left-0 right-0 h-1 z-30"
+            style={{ backgroundColor: hexToRgba(tvCfg.textColor, 0.1) }}
+          >
+            <div
+              className="h-full transition-all duration-200 ease-linear"
+              style={{
+                width: `${bellProgressPct}%`,
+                backgroundColor: tvCfg.accentColor,
+              }}
+            />
+          </div>
+        </>
+      )}
     </div>
   );
 };
-

@@ -15,6 +15,7 @@ export const ALL_PERMISSION_KEYS: PermissionKey[] = [
   'sounds_manage',
   'calendar_edit',
   'volume_edit',
+  'tv_show_edit',
   'logs_view',
   'debian_view',
   'terminal_access',
@@ -64,6 +65,12 @@ export const PERMISSION_DEFINITIONS: PermissionMeta[] = [
     tabId: 'volume',
   },
   {
+    key: 'tv_show_edit',
+    label: 'Pokaz TV i slajdy',
+    description: 'Zarządzanie prezentacjami, obrazami, plikami PDF, stronami WWW i ogłoszeniami na ekranie TV',
+    tabId: 'tvshow',
+  },
+  {
     key: 'logs_view',
     label: 'Dziennik zdarzeń',
     description: 'Przeglądanie i czyszczenie historii dzwonków oraz radia',
@@ -110,6 +117,7 @@ export function getDefaultTabForPermissions(permissions: PermissionKey[]): strin
   if (permissions.includes('sounds_manage')) return 'sounds';
   if (permissions.includes('calendar_edit')) return 'calendar';
   if (permissions.includes('volume_edit')) return 'volume';
+  if (permissions.includes('tv_show_edit')) return 'tvshow';
   if (permissions.includes('logs_view')) return 'logs';
   if (permissions.includes('debian_view')) return 'debian';
   if (permissions.includes('terminal_access')) return 'terminal';

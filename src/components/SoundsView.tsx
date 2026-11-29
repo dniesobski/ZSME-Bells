@@ -712,7 +712,7 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
             <p className="text-xs text-slate-300 leading-relaxed">
               Tradycyjne dzwonki elektromechaniczne generują hałas o natężeniu przekraczającym 95-105 dB,
               wywołując nagły skok ciśnienia i poziomu kortyzolu u dzieci i pedagogów. Bezstresowe dzwonki{' '}
-              <strong className="text-amber-300">HarmoniaBell</strong> wykorzystują naturalne skale
+              <strong className="text-amber-300">ZSMEBellController</strong> wykorzystują naturalne skale
               pentatoniczne, miękki narastający atak (soft attack) oraz aksamitne wybrzmienie dzwonków
               wietrznych Koshi, marimby i gongów tybetańskich.
             </p>

@@ -37,3 +37,17 @@
 .no-scrollbar::-webkit-scrollbar {
   display: none;
 }
+
+@keyframes tvFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.animate-tv-fade {
+  animation: tvFadeIn 0.35s ease-out;
+}
+

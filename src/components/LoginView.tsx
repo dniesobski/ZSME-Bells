@@ -60,7 +60,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
         token: data.token,
       });
     } catch {
-      setError('Błąd połączenia z serwerem HarmoniaBell.');
+      setError('Błąd połączenia z serwerem ZSMEBellController.');
     } finally {
       setIsSubmitting(false);
     }
@@ -76,7 +76,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
               <Radio className="w-6 h-6" />
             </div>
             <h1 className="text-2xl font-bold tracking-tight text-white">
-              HarmoniaBell <span className="font-mono text-xs font-normal text-slate-400">Debian 13</span>
+              ZSMEBellController <span className="font-mono text-xs font-normal text-slate-400">Debian 13</span>
             </h1>
             <p className="text-xs text-slate-400">
               Panel zarządzania dzwonkami szkolnymi i radiowęzłem
@@ -179,7 +179,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
       </div>
 
       <footer className="text-center text-[11px] text-slate-500 py-3">
-        HarmoniaBell · Dostęp publiczny do tablicy informacyjnej: <span className="font-mono text-slate-400">/tv</span>
+        ZSMEBellController · Dostęp publiczny do tablicy informacyjnej: <span className="font-mono text-slate-400">/tv</span>
       </footer>
     </div>
   );
