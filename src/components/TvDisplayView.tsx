@@ -479,8 +479,9 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({
   // ==================== SLIDE STAGE RENDERER ====================
   if (isShowingSlide && currentVirtualItem?.slide) {
     const activeSlide: TvSlideItem = currentVirtualItem.slide;
-    const showClockBar =
-      tvSlideshow.showClockBarOnSlides && tvSlideshow.displayMode !== 'slides_only';
+    const showClockBar = playlist.isOffHours
+      ? playlist.offHoursShowClockBar !== false
+      : tvSlideshow.showClockBarOnSlides && tvSlideshow.displayMode !== 'slides_only';
     const progressPct = Math.min(
       100,
       Math.max(0, (elapsedSec / Math.max(1, currentVirtualItem.durationSeconds)) * 100)
@@ -744,8 +745,11 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({
               {playlist.pinnedActive && (
                 <Pin className="w-3.5 h-3.5 shrink-0" style={{ color: tvCfg.accentColor }} />
               )}
+              {playlist.isOffHours && (
+                <Moon className="w-3.5 h-3.5 shrink-0" style={{ color: tvCfg.accentColor }} />
+              )}
               <span className="font-sans font-semibold max-w-[200px] sm:max-w-xs truncate">
-                {activeSlide.title}
+                {playlist.isOffHours ? `Poza harmonogramem · ${activeSlide.title}` : activeSlide.title}
               </span>
               {activeSlide.type === 'pdf' && (currentVirtualItem.totalPages || 1) > 1 && (
                 <span style={{ color: tvCfg.accentColor }}>
@@ -765,7 +769,7 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({
         {barPos === 'bottom' && compactSlideBarElement}
 
         {/* Thin Slide Progress Line */}
-        {tvSlideshow.showSlideProgress && (
+        {tvSlideshow.showSlideProgress && !(playlist.isOffHours && playlist.items.length <= 1) && (
           <div
             className="w-full h-1 shrink-0"
             style={{ backgroundColor: hexToRgba(tvCfg.textColor, 0.1) }}

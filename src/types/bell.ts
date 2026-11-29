@@ -198,11 +198,31 @@ export interface TvSlideItem {
   createdAt?: string;
 }
 
+export type TvOffHoursMode = 'bells' | 'file' | 'url';
+
+export interface TvOffHoursFallback {
+  mode: TvOffHoursMode;
+  mediaType?: 'image' | 'pdf';
+  mediaFilename?: string;
+  mediaUrl?: string;
+  pageCount?: number;
+  pageDurationSeconds?: number;
+  fitMode?: TvSlideFitMode;
+  url?: string;
+  showClockBar?: boolean;
+  title?: string;
+}
+
 export interface TvSlideshowConfig {
   enabled: boolean;
   displayMode: TvDisplayMode;
   bellsDurationSeconds: number;
   showDuring: TvShowDuring;
+  activeHoursEnabled?: boolean;
+  activeDays?: number[]; // 0 = Niedziela, 1 = Poniedziałek ... 6 = Sobota
+  activeFromTime?: string; // "HH:mm"
+  activeToTime?: string; // "HH:mm"
+  offHoursFallback?: TvOffHoursFallback;
   showClockBarOnSlides: boolean;
   showSlideProgress: boolean;
   transition: 'fade' | 'none';

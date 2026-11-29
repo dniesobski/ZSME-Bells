@@ -29,12 +29,16 @@ import {
   Loader2,
   Bell,
   ListOrdered,
+  Moon,
+  Sun,
 } from 'lucide-react';
 import {
   AppConfig,
   SystemStatus,
   TvAnnouncementTheme,
   TvDisplayMode,
+  TvOffHoursFallback,
+  TvOffHoursMode,
   TvShowDuring,
   TvSlideFitMode,
   TvSlideItem,
@@ -51,6 +55,7 @@ import {
   getSlideScheduleStatus,
   getSlideTotalDuration,
   isSafeHttpUrl,
+  isWithinTvActiveHours,
   SlideScheduleStatus,
 } from '../utils/tvSlideshow';
 import { PdfSlideCanvas } from './PdfSlideCanvas';
@@ -144,30 +149,78 @@ const NumericDurationInput: React.FC<NumericDurationInputProps> = ({
   );
 };
 
+const TV_WEEK_DAYS = [
+  { key: 1, short: 'Pn', name: 'Poniedziałek' },
+  { key: 2, short: 'Wt', name: 'Wtorek' },
+  { key: 3, short: 'Śr', name: 'Środa' },
+  { key: 4, short: 'Cz', name: 'Czwartek' },
+  { key: 5, short: 'Pt', name: 'Piątek' },
+  { key: 6, short: 'So', name: 'Sobota' },
+  { key: 0, short: 'Nd', name: 'Niedziela' },
+] as const;
+
+const TV_DAY_ORDER = [1, 2, 3, 4, 5, 6, 0];
+
+function sortTvDays(days: number[]): number[] {
+  const uniq = new Set(days.filter((d) => TV_DAY_ORDER.includes(d)));
+  return TV_DAY_ORDER.filter((d) => uniq.has(d));
+}
+
+function formatActiveDaysSummary(days: number[] | undefined): string {
+  const sorted = sortTvDays(Array.isArray(days) ? days : TV_DAY_ORDER);
+  if (sorted.length === 0) return 'Brak wybranych dni';
+  if (sorted.length === 7) return 'Cały tydzień';
+  const keyStr = sorted.join(',');
+  if (keyStr === '1,2,3,4,5') return 'Pon–Pt';
+  if (keyStr === '1,2,3,4,5,6') return 'Pon–Sob';
+  if (keyStr === '6,0') return 'Weekend (So–Nd)';
+  return sorted
+    .map((d) => TV_WEEK_DAYS.find((w) => w.key === d)?.short || '')
+    .filter(Boolean)
+    .join(', ');
+}
+
+const normalizeSlideshowState = (raw?: Partial<TvSlideshowConfig>): TvSlideshowConfig => ({
+  ...DEFAULT_TV_SLIDESHOW_CONFIG,
+  ...(raw || {}),
+  activeHoursEnabled: Boolean(raw?.activeHoursEnabled),
+  activeDays: Array.isArray(raw?.activeDays)
+    ? sortTvDays(raw.activeDays)
+    : [...(DEFAULT_TV_SLIDESHOW_CONFIG.activeDays || TV_DAY_ORDER)],
+  activeFromTime: raw?.activeFromTime || DEFAULT_TV_SLIDESHOW_CONFIG.activeFromTime || '07:00',
+  activeToTime: raw?.activeToTime || DEFAULT_TV_SLIDESHOW_CONFIG.activeToTime || '18:00',
+  offHoursFallback: {
+    ...DEFAULT_TV_SLIDESHOW_CONFIG.offHoursFallback,
+    ...(raw?.offHoursFallback || {}),
+    mode: raw?.offHoursFallback?.mode || 'bells',
+  },
+  slides: Array.isArray(raw?.slides) ? raw.slides : [],
+});
+
 export const TvShowView: React.FC<TvShowViewProps> = ({
   config,
   status,
   onSaveConfig,
   onOpenTvMode,
 }) => {
-  const [slideshow, setSlideshow] = useState<TvSlideshowConfig>(() => ({
-    ...DEFAULT_TV_SLIDESHOW_CONFIG,
-    ...(config.tvSlideshow || {}),
-    slides: Array.isArray(config.tvSlideshow?.slides) ? config.tvSlideshow.slides : [],
-  }));
+  const [slideshow, setSlideshow] = useState<TvSlideshowConfig>(() =>
+    normalizeSlideshowState(config.tvSlideshow)
+  );
 
   useEffect(() => {
-    setSlideshow({
-      ...DEFAULT_TV_SLIDESHOW_CONFIG,
-      ...(config.tvSlideshow || {}),
-      slides: Array.isArray(config.tvSlideshow?.slides) ? config.tvSlideshow.slides : [],
-    });
+    setSlideshow(normalizeSlideshowState(config.tvSlideshow));
   }, [config.tvSlideshow]);
 
   const [isSaving, setIsSaving] = useState(false);
   const [hasUnsavedSettings, setHasUnsavedSettings] = useState(false);
   const [filterMode, setFilterMode] = useState<FilterMode>('all');
   const [nowTick, setNowTick] = useState(() => new Date());
+
+  // Off-hours fallback UI state
+  const offHoursFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [isUploadingOffHours, setIsUploadingOffHours] = useState(false);
+  const [offHoursShowUrlTest, setOffHoursShowUrlTest] = useState(false);
+  const [offHoursError, setOffHoursError] = useState<string | null>(null);
 
   // Creator Form State
   const [creatorKind, setCreatorKind] = useState<CreatorKind>('file');
@@ -235,15 +288,132 @@ export const TvShowView: React.FC<TvShowViewProps> = ({
     setHasUnsavedSettings(true);
   };
 
+  const toggleActiveDay = (dayKey: number) => {
+    setSlideshow((prev) => {
+      const current = Array.isArray(prev.activeDays) ? prev.activeDays : TV_DAY_ORDER;
+      const nextDays = current.includes(dayKey)
+        ? current.filter((d) => d !== dayKey)
+        : [...current, dayKey];
+      return { ...prev, activeDays: sortTvDays(nextDays) };
+    });
+    setHasUnsavedSettings(true);
+  };
+
+  const updateOffHours = (patch: Partial<TvOffHoursFallback>) => {
+    setOffHoursError(null);
+    setSlideshow((prev) => ({
+      ...prev,
+      offHoursFallback: {
+        mode: 'bells',
+        fitMode: 'contain',
+        pageDurationSeconds: 15,
+        showClockBar: true,
+        title: 'Ekran po godzinach',
+        ...(prev.offHoursFallback || {}),
+        ...patch,
+      },
+    }));
+    setHasUnsavedSettings(true);
+  };
+
+  const validateOffHoursBeforeSave = (cfg: TvSlideshowConfig): boolean => {
+    setOffHoursError(null);
+    if (!cfg.activeHoursEnabled) return true;
+    const fb = cfg.offHoursFallback;
+    if (fb?.mode === 'url' && !isSafeHttpUrl(fb.url)) {
+      setOffHoursError(
+        'Podaj prawidłowy adres URL (http:// lub https://) do wyświetlania poza godzinami emisji slajdów.'
+      );
+      return false;
+    }
+    if (fb?.mode === 'file' && !fb.mediaUrl) {
+      setOffHoursError(
+        'Wgraj plik graficzny lub PDF (albo wybierz istniejący z listy) dla trybu po godzinach.'
+      );
+      return false;
+    }
+    return true;
+  };
+
   const handleSaveSettingsOnly = async () => {
+    if (!validateOffHoursBeforeSave(slideshow)) return;
     await persistSlideshow(slideshow);
   };
 
   const handleOpenTvWithAutoSave = async () => {
     if (hasUnsavedSettings) {
+      if (!validateOffHoursBeforeSave(slideshow)) return;
       await persistSlideshow(slideshow);
     }
     onOpenTvMode();
+  };
+
+  const handleOffHoursFileSelected = async (file: File | null) => {
+    setOffHoursError(null);
+    if (!file) return;
+    if (file.size > 35 * 1024 * 1024) {
+      setOffHoursError('Plik jest zbyt duży (maksymalnie 35 MB).');
+      return;
+    }
+
+    setIsUploadingOffHours(true);
+    try {
+      const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+      let pageCount = 1;
+      if (isPdf) {
+        try {
+          const buffer = await file.arrayBuffer();
+          pageCount = await getPdfPageCountFromBuffer(buffer);
+        } catch {
+          pageCount = 1;
+        }
+      }
+
+      const base64Data = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Nie udało się odczytać pliku.'));
+        reader.readAsDataURL(file);
+      });
+
+      const res = await apiFetch('/api/tv-show/upload', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          base64Data,
+          filename: file.name,
+          pageCount,
+        }),
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Błąd przesyłania pliku na serwer.');
+      }
+
+      const nextSlideshow: TvSlideshowConfig = {
+        ...slideshow,
+        offHoursFallback: {
+          mode: 'file',
+          fitMode: 'contain',
+          pageDurationSeconds: 15,
+          showClockBar: true,
+          ...(slideshow.offHoursFallback || {}),
+          mediaType: data.type,
+          mediaFilename: data.filename,
+          mediaUrl: data.mediaUrl,
+          title: file.name.replace(/\.[^.]+$/, '') || 'Ekran po godzinach',
+          ...(data.type === 'pdf' ? { pageCount: data.pageCount || pageCount } : { pageCount: undefined }),
+        },
+      };
+
+      if (offHoursFileInputRef.current) offHoursFileInputRef.current.value = '';
+      await persistSlideshow(nextSlideshow);
+    } catch (err: any) {
+      setOffHoursError(err?.message || 'Błąd przesyłania pliku dla trybu po godzinach.');
+    } finally {
+      setIsUploadingOffHours(false);
+    }
   };
 
   const handleFileSelected = async (file: File | null) => {
@@ -538,15 +708,42 @@ export const TvShowView: React.FC<TvShowViewProps> = ({
     ? slideshow.slides.find((s) => s.id === slideshow.pinnedSlideId) || null
     : null;
 
+  const isCurrentlyActiveHours = isWithinTvActiveHours(slideshow, nowTick);
+  const currentActiveDays = Array.isArray(slideshow.activeDays) ? slideshow.activeDays : TV_DAY_ORDER;
+  const activeDaysSummary = formatActiveDaysSummary(currentActiveDays);
+  const offHoursCfg: TvOffHoursFallback = slideshow.offHoursFallback || {
+    mode: 'bells',
+    fitMode: 'contain',
+    pageDurationSeconds: 15,
+    showClockBar: true,
+    title: 'Ekran po godzinach',
+  };
+  const offHoursUrlEmbedSuggestion = useMemo(
+    () =>
+      offHoursCfg.mode === 'url' && offHoursCfg.url
+        ? detectEmbeddableUrlSuggestion(offHoursCfg.url, 60)
+        : null,
+    [offHoursCfg.mode, offHoursCfg.url]
+  );
+  const existingMediaSlides = useMemo(
+    () =>
+      slideshow.slides.filter(
+        (s) => (s.type === 'image' || s.type === 'pdf') && Boolean(s.mediaUrl) && Boolean(s.mediaFilename)
+      ),
+    [slideshow.slides]
+  );
+
   const playlistPreviewData = useMemo(() => {
     const live = buildTvPlaylist(slideshow, status?.currentPeriod.type, nowTick);
     const planned = buildTvPlaylist(
-      { ...slideshow, showDuring: 'always' },
+      { ...slideshow, showDuring: 'always', activeHoursEnabled: false },
       status?.currentPeriod.type,
       nowTick
     );
     const display = live.items.length > 0 ? live : planned;
+    const isPausedByOffHours = live.isOffHours && slideshow.enabled && slideshow.displayMode !== 'bells_only';
     const isPausedByPeriod =
+      !live.isOffHours &&
       slideshow.enabled &&
       slideshow.displayMode !== 'bells_only' &&
       live.items.length === 0 &&
@@ -565,6 +762,7 @@ export const TvShowView: React.FC<TvShowViewProps> = ({
       live,
       planned,
       display,
+      isPausedByOffHours,
       isPausedByPeriod,
       urlItems,
     };
@@ -756,6 +954,521 @@ export const TvShowView: React.FC<TvShowViewProps> = ({
             />
             <span>Pokazuj pasek postępu slajdu i licznik stron (np. PDF str. 2/3)</span>
           </label>
+        </div>
+
+        {/* Active Schedule Window (Days of Week + Hours) & Off-Hours Fallback Screen */}
+        <div className="mt-4 pt-4 border-t border-slate-700/60 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <Clock className="w-4 h-4 text-amber-400 shrink-0" />
+                <h4 className="text-xs font-bold text-white uppercase tracking-wider">
+                  Dni tygodnia i godziny emisji slajdów oraz ekran poza nimi (np. nocny / weekend)
+                </h4>
+                {slideshow.activeHoursEnabled && (
+                  <span
+                    className={`px-2 py-0.5 rounded text-[10px] font-semibold inline-flex items-center gap-1 ${
+                      isCurrentlyActiveHours
+                        ? 'bg-emerald-950/70 border border-emerald-700/70 text-emerald-300'
+                        : 'bg-indigo-950/70 border border-indigo-700/70 text-indigo-300'
+                    }`}
+                  >
+                    {isCurrentlyActiveHours ? (
+                      <>
+                        <Sun className="w-3 h-3" />
+                        <span>Teraz: aktywna pętla slajdów</span>
+                      </>
+                    ) : (
+                      <>
+                        <Moon className="w-3 h-3" />
+                        <span>Teraz: tryb poza harmonogramem</span>
+                      </>
+                    )}
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-400">
+                Ustaw dni tygodnia i godziny działania pokazu slajdów oraz treść zastępczą (plik lub adres URL) wyświetlaną poza tym czasem
+              </p>
+            </div>
+
+            <label className="flex items-center gap-2.5 text-xs font-semibold text-slate-200 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={Boolean(slideshow.activeHoursEnabled)}
+                onChange={(e) => {
+                  setOffHoursError(null);
+                  updateSettings({ activeHoursEnabled: e.target.checked });
+                }}
+                className="w-4 h-4 rounded bg-slate-900 border-slate-700 text-amber-400 focus:ring-0 cursor-pointer"
+              />
+              <span>Włącz harmonogram dni i godzin</span>
+            </label>
+          </div>
+
+          {slideshow.activeHoursEnabled && (
+            <div className="p-4 rounded-xl bg-slate-900/70 border border-slate-700/70 space-y-4 text-xs">
+              {offHoursError && (
+                <div className="p-3 rounded-lg bg-rose-950/60 border border-rose-800/80 text-xs text-rose-200 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                  <span>{offHoursError}</span>
+                </div>
+              )}
+
+              {/* Row 1: Days of Week */}
+              <div className="space-y-2 pb-3 border-b border-slate-800">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-slate-200 font-semibold flex items-center gap-1.5">
+                    <Calendar className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Dni tygodnia wyświetlania slajdów:</span>
+                    <span className="text-amber-300 font-mono font-normal">({activeDaysSummary})</span>
+                  </label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {[
+                      { label: 'Pon–Pt', days: [1, 2, 3, 4, 5] },
+                      { label: 'Pon–Sob', days: [1, 2, 3, 4, 5, 6] },
+                      { label: 'Cały tydzień', days: [1, 2, 3, 4, 5, 6, 0] },
+                      { label: 'Weekend', days: [6, 0] },
+                    ].map((preset) => {
+                      const matches =
+                        sortTvDays(preset.days).join(',') === currentActiveDays.join(',');
+                      return (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          onClick={() => updateSettings({ activeDays: [...preset.days] })}
+                          className={`px-2 py-1 rounded border text-[11px] cursor-pointer transition-colors ${
+                            matches
+                              ? 'bg-amber-400/20 border-amber-400 text-amber-300 font-semibold'
+                              : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-300'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-7 gap-1.5">
+                  {TV_WEEK_DAYS.map((day) => {
+                    const selected = currentActiveDays.includes(day.key);
+                    return (
+                      <button
+                        key={day.key}
+                        type="button"
+                        title={day.name}
+                        onClick={() => toggleActiveDay(day.key)}
+                        className={`py-2 px-1 rounded-lg border text-center font-semibold transition-colors cursor-pointer ${
+                          selected
+                            ? 'bg-amber-400/20 border-amber-400 text-amber-200'
+                            : 'bg-slate-950/70 border-slate-800 text-slate-500 hover:text-slate-300 hover:border-slate-700'
+                        }`}
+                      >
+                        <div className="text-xs">{day.short}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {currentActiveDays.length === 0 && (
+                  <p className="text-[11px] text-amber-300">
+                    Nie wybrano żadnego dnia — ekran TV będzie stale wyświetlać wybraną poniżej treść zastępczą.
+                  </p>
+                )}
+              </div>
+
+              {/* Row 2: Time Window From - To */}
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
+                <div className="md:col-span-3">
+                  <label className="block text-slate-300 font-medium mb-1">
+                    Slajdy aktywne od godziny
+                  </label>
+                  <input
+                    type="time"
+                    value={slideshow.activeFromTime || '07:00'}
+                    onChange={(e) => updateSettings({ activeFromTime: e.target.value || '07:00' })}
+                    className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-amber-300 font-mono tabular-nums focus:outline-none focus:border-amber-400"
+                  />
+                </div>
+
+                <div className="md:col-span-3">
+                  <label className="block text-slate-300 font-medium mb-1">
+                    Slajdy aktywne do godziny
+                  </label>
+                  <input
+                    type="time"
+                    value={slideshow.activeToTime || '18:00'}
+                    onChange={(e) => updateSettings({ activeToTime: e.target.value || '18:00' })}
+                    className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-amber-300 font-mono tabular-nums focus:outline-none focus:border-amber-400"
+                  />
+                </div>
+
+                <div className="md:col-span-6 space-y-1.5">
+                  <span className="block text-slate-400 text-[11px]">Szybkie szablony godzin:</span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {[
+                      { label: '07:00 – 16:00', from: '07:00', to: '16:00' },
+                      { label: '07:00 – 18:00', from: '07:00', to: '18:00' },
+                      { label: '07:30 – 19:30', from: '07:30', to: '19:30' },
+                      { label: 'Cała doba (00:00)', from: '00:00', to: '00:00' },
+                    ].map((preset) => (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() =>
+                          updateSettings({ activeFromTime: preset.from, activeToTime: preset.to })
+                        }
+                        className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-mono text-[11px] cursor-pointer transition-colors"
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {(slideshow.activeFromTime || '07:00') === (slideshow.activeToTime || '18:00') && (
+                <p className="text-[11px] text-sky-300">
+                  Godzina „od” i „do” są takie same — slajdy wyświetlają się przez całą dobę w wybrane dni tygodnia, a w pozostałe dni działa ekran zastępczy.
+                </p>
+              )}
+
+              {/* Row 3: Off-Hours Mode Selector */}
+              <div className="space-y-2.5 pt-2 border-t border-slate-800">
+                <label className="block text-slate-200 font-semibold">
+                  Co wyświetlać poza wybranymi dniami ({activeDaysSummary}) i godzinami (
+                  {(slideshow.activeFromTime || '07:00') === (slideshow.activeToTime || '18:00')
+                    ? 'cała doba'
+                    : `${slideshow.activeFromTime || '07:00'}–${slideshow.activeToTime || '18:00'}`}
+                  ):
+                </label>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {(
+                    [
+                      {
+                        id: 'file',
+                        label: 'Plik (Zdjęcie / PDF)',
+                        desc: 'Wyświetl grafikę nocną lub dokument PDF',
+                        icon: ImageIcon,
+                      },
+                      {
+                        id: 'url',
+                        label: 'Adres URL (Strona WWW)',
+                        desc: 'Osadź wybraną stronę lub zegar nocny',
+                        icon: Globe,
+                      },
+                      {
+                        id: 'bells',
+                        label: 'Ekran dzwonków / zegar',
+                        desc: 'Powrót do standardowej planszy systemu',
+                        icon: Bell,
+                      },
+                    ] as { id: TvOffHoursMode; label: string; desc: string; icon: React.ComponentType<{ className?: string }> }[]
+                  ).map((opt) => {
+                    const Icon = opt.icon;
+                    const active = offHoursCfg.mode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => updateOffHours({ mode: opt.id })}
+                        className={`p-3 rounded-lg border text-left transition-colors cursor-pointer flex items-start gap-2.5 ${
+                          active
+                            ? 'bg-amber-400/15 border-amber-400 text-white'
+                            : 'bg-slate-950/60 border-slate-700/80 text-slate-300 hover:border-slate-600'
+                        }`}
+                      >
+                        <Icon className={`w-4 h-4 shrink-0 mt-0.5 ${active ? 'text-amber-400' : 'text-slate-400'}`} />
+                        <div className="min-w-0">
+                          <div className="font-semibold text-xs">{opt.label}</div>
+                          <div className="text-[11px] text-slate-400 mt-0.5">{opt.desc}</div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Row 3A: Off-Hours File Config */}
+              {offHoursCfg.mode === 'file' && (
+                <div className="p-3.5 rounded-lg bg-slate-950/70 border border-slate-800 space-y-3">
+                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-start">
+                    <div className="lg:col-span-6 space-y-2">
+                      <label className="block text-slate-300 font-medium">
+                        Wgraj plik graficzny lub PDF na godziny po zamknięciu
+                      </label>
+                      <label className="flex items-center justify-center gap-2 p-3 rounded-lg border border-dashed border-slate-600 bg-slate-900/70 hover:border-amber-400/70 transition-colors cursor-pointer text-center">
+                        {isUploadingOffHours ? (
+                          <>
+                            <Loader2 className="w-4 h-4 text-amber-400 animate-spin" />
+                            <span className="text-slate-200 font-medium">Przesyłanie pliku...</span>
+                          </>
+                        ) : (
+                          <>
+                            <Upload className="w-4 h-4 text-amber-400" />
+                            <span className="text-slate-200 font-medium">
+                              Kliknij, aby wgrać zdjęcie (JPG/PNG/WEBP) lub PDF
+                            </span>
+                          </>
+                        )}
+                        <input
+                          ref={offHoursFileInputRef}
+                          type="file"
+                          disabled={isUploadingOffHours}
+                          accept=".jpg,.jpeg,.png,.webp,.gif,.pdf,application/pdf,image/*"
+                          onChange={(e) => void handleOffHoursFileSelected(e.target.files?.[0] || null)}
+                          className="hidden"
+                        />
+                      </label>
+
+                      {existingMediaSlides.length > 0 && (
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">
+                            Lub wybierz z już dodanych plików w kolejce:
+                          </label>
+                          <select
+                            value=""
+                            onChange={(e) => {
+                              const picked = existingMediaSlides.find((s) => s.id === e.target.value);
+                              if (!picked) return;
+                              updateOffHours({
+                                mode: 'file',
+                                mediaType: picked.type === 'pdf' ? 'pdf' : 'image',
+                                mediaFilename: picked.mediaFilename,
+                                mediaUrl: picked.mediaUrl,
+                                pageCount: picked.type === 'pdf' ? picked.pageCount || 1 : undefined,
+                                fitMode: picked.fitMode || 'contain',
+                                title: picked.title,
+                              });
+                            }}
+                            className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-slate-200 text-xs focus:outline-none focus:border-amber-400"
+                          >
+                            <option value="">-- Wybierz istniejący plik ze slajdów --</option>
+                            {existingMediaSlides.map((s) => (
+                              <option key={s.id} value={s.id}>
+                                {s.title} ({s.type === 'pdf' ? `PDF ${s.pageCount || 1} str.` : 'Obraz'})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="lg:col-span-6 space-y-2.5">
+                      {offHoursCfg.mediaUrl ? (
+                        <div className="p-3 rounded-lg bg-slate-900 border border-slate-700 flex items-center justify-between gap-3">
+                          <div className="flex items-center gap-3 min-w-0">
+                            <div className="w-16 h-11 rounded bg-slate-950 border border-slate-700 overflow-hidden flex items-center justify-center shrink-0">
+                              {offHoursCfg.mediaType === 'pdf' ? (
+                                <div className="flex flex-col items-center text-sky-400">
+                                  <FileText className="w-4 h-4" />
+                                  <span className="text-[10px] font-mono font-bold">
+                                    {offHoursCfg.pageCount || 1} str.
+                                  </span>
+                                </div>
+                              ) : (
+                                <img
+                                  src={offHoursCfg.mediaUrl}
+                                  alt={offHoursCfg.title || 'Ekran nocny'}
+                                  referrerPolicy="no-referrer"
+                                  className="w-full h-full object-cover"
+                                />
+                              )}
+                            </div>
+                            <div className="min-w-0">
+                              <div className="font-semibold text-white truncate">
+                                {offHoursCfg.title || offHoursCfg.mediaFilename}
+                              </div>
+                              <div className="text-[11px] text-slate-400 font-mono truncate">
+                                {offHoursCfg.mediaType === 'pdf'
+                                  ? `PDF (${offHoursCfg.pageCount || 1} str.)`
+                                  : 'Obrazek nocny'}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPreviewSlide({
+                                  id: '__off_hours_preview__',
+                                  title: offHoursCfg.title || 'Ekran po godzinach',
+                                  type: offHoursCfg.mediaType === 'pdf' ? 'pdf' : 'image',
+                                  enabled: true,
+                                  durationSeconds: offHoursCfg.pageDurationSeconds || 15,
+                                  mediaUrl: offHoursCfg.mediaUrl,
+                                  mediaFilename: offHoursCfg.mediaFilename,
+                                  pageCount: offHoursCfg.pageCount,
+                                  fitMode: offHoursCfg.fitMode || 'contain',
+                                });
+                                setPreviewPdfPage(1);
+                              }}
+                              className="px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 flex items-center gap-1 cursor-pointer"
+                            >
+                              <Eye className="w-3.5 h-3.5 text-amber-400" />
+                              <span>Podgląd</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateOffHours({
+                                  mediaFilename: undefined,
+                                  mediaUrl: undefined,
+                                  mediaType: undefined,
+                                  pageCount: undefined,
+                                })
+                              }
+                              title="Usuń przypisany plik"
+                              className="p-1.5 rounded bg-slate-800 hover:bg-rose-950 border border-slate-700 hover:border-rose-800 text-slate-400 hover:text-rose-300 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="p-3 rounded-lg bg-slate-900/50 border border-slate-800 text-slate-400 text-[11px]">
+                          Brak przypisanego pliku — wgraj obrazek lub PDF po lewej stronie. Dopóki plik nie zostanie wybrany, po godzinach pokaże się ekran dzwonków.
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">Dopasowanie na ekranie</label>
+                          <select
+                            value={offHoursCfg.fitMode || 'contain'}
+                            onChange={(e) => updateOffHours({ fitMode: e.target.value as TvSlideFitMode })}
+                            className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-slate-100 text-xs"
+                          >
+                            <option value="contain">Dopasuj cały widok (contain)</option>
+                            <option value="cover">Wypełnij cały ekran (cover)</option>
+                          </select>
+                        </div>
+
+                        {offHoursCfg.mediaType === 'pdf' && (
+                          <div>
+                            <label className="block text-[11px] text-slate-400 mb-1">
+                              Czas 1 strony PDF (s)
+                            </label>
+                            <NumericDurationInput
+                              min={2}
+                              max={3600}
+                              fallback={15}
+                              value={offHoursCfg.pageDurationSeconds || 15}
+                              onChangeValue={(val) => updateOffHours({ pageDurationSeconds: val })}
+                              className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-amber-300 font-mono tabular-nums text-xs"
+                            />
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Row 3B: Off-Hours URL Config */}
+              {offHoursCfg.mode === 'url' && (
+                <div className="p-3.5 rounded-lg bg-slate-950/70 border border-slate-800 space-y-3">
+                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
+                    <div className="lg:col-span-8">
+                      <label className="block text-slate-300 font-medium mb-1">
+                        Adres URL wyświetlany poza godzinami emisji slajdów *
+                      </label>
+                      <input
+                        type="url"
+                        value={offHoursCfg.url || ''}
+                        onChange={(e) => updateOffHours({ url: e.target.value })}
+                        placeholder="https://twojaszkola.pl/ekran-nocny"
+                        className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-amber-200 font-mono focus:outline-none focus:border-amber-400"
+                      />
+                    </div>
+                    <div className="lg:col-span-4">
+                      <label className="block text-slate-300 font-medium mb-1">Nazwa ekranu (opcjonalnie)</label>
+                      <input
+                        type="text"
+                        maxLength={140}
+                        value={offHoursCfg.title || ''}
+                        onChange={(e) => updateOffHours({ title: e.target.value })}
+                        placeholder="np. Tryb nocny"
+                        className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-slate-100 focus:outline-none focus:border-amber-400"
+                      />
+                    </div>
+                  </div>
+
+                  {offHoursUrlEmbedSuggestion && (
+                    <button
+                      type="button"
+                      onClick={() => updateOffHours({ url: offHoursUrlEmbedSuggestion.embedUrl })}
+                      className="w-full p-2.5 rounded-lg bg-emerald-950/50 hover:bg-emerald-900/60 border border-emerald-700/70 text-emerald-200 text-left flex items-center gap-2 cursor-pointer transition-colors"
+                    >
+                      <Sparkles className="w-4 h-4 text-emerald-400 shrink-0" />
+                      <span className="text-[11px] font-medium">{offHoursUrlEmbedSuggestion.label}</span>
+                    </button>
+                  )}
+
+                  {isSafeHttpUrl(offHoursCfg.url) && (
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={() => setOffHoursShowUrlTest((prev) => !prev)}
+                          className="text-[11px] text-amber-300 hover:underline flex items-center gap-1 cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          <span>{offHoursShowUrlTest ? 'Ukryj podgląd URL' : 'Przetestuj osadzanie URL poniżej'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPreviewSlide({
+                              id: '__off_hours_url_preview__',
+                              title: offHoursCfg.title || 'Ekran po godzinach',
+                              type: 'url',
+                              enabled: true,
+                              durationSeconds: 60,
+                              url: offHoursCfg.url,
+                            });
+                            setPreviewPdfPage(1);
+                          }}
+                          className="text-[11px] text-slate-300 hover:text-white flex items-center gap-1 cursor-pointer"
+                        >
+                          <MonitorPlay className="w-3.5 h-3.5 text-emerald-400" />
+                          <span>Pełny podgląd w oknie</span>
+                        </button>
+                      </div>
+
+                      {offHoursShowUrlTest && (
+                        <div className="rounded-lg border border-slate-700 bg-slate-950 overflow-hidden h-44">
+                          <iframe
+                            src={offHoursCfg.url}
+                            title="Podgląd URL po godzinach"
+                            sandbox="allow-scripts allow-same-origin allow-forms allow-presentation"
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full border-0 bg-white"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Row 4: Clock bar toggle on off-hours screen */}
+              {(offHoursCfg.mode === 'file' || offHoursCfg.mode === 'url') && (
+                <label className="flex items-center gap-2 text-slate-300 cursor-pointer pt-1">
+                  <input
+                    type="checkbox"
+                    checked={offHoursCfg.showClockBar !== false}
+                    onChange={(e) => updateOffHours({ showClockBar: e.target.checked })}
+                    className="w-4 h-4 rounded bg-slate-900 border-slate-700 text-amber-400 focus:ring-0"
+                  />
+                  <span>Pokazuj kompaktowy pasek zegara i statusu również na ekranie po godzinach</span>
+                </label>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
@@ -1437,6 +2150,25 @@ export const TvShowView: React.FC<TvShowViewProps> = ({
                 Tryb przypiętego slajdu · {playlistPreviewData.display.items.length}{' '}
                 {playlistPreviewData.display.items.length === 1 ? 'ekran' : 'ekranów'} (
                 {formatDurationSeconds(playlistPreviewData.display.totalLoopSeconds)})
+              </span>
+            ) : playlistPreviewData.isPausedByOffHours ? (
+              <span className="text-indigo-300 font-semibold flex items-center gap-1.5">
+                <Moon className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  Poza harmonogramem ({activeDaysSummary},{' '}
+                  {(slideshow.activeFromTime || '07:00') === (slideshow.activeToTime || '18:00')
+                    ? 'cała doba'
+                    : `${slideshow.activeFromTime || '07:00'}–${slideshow.activeToTime || '18:00'}`}
+                  ) · aktywny ekran zastępczy (
+                  {offHoursCfg.mode === 'file' && offHoursCfg.mediaUrl
+                    ? offHoursCfg.mediaType === 'pdf'
+                      ? 'Plik PDF'
+                      : 'Grafika'
+                    : offHoursCfg.mode === 'url' && isSafeHttpUrl(offHoursCfg.url)
+                    ? 'Strona WWW'
+                    : 'Ekran dzwonków'}
+                  )
+                </span>
               </span>
             ) : playlistPreviewData.isPausedByPeriod ? (
               <span className="text-sky-300 font-semibold">

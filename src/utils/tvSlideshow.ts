@@ -68,6 +68,47 @@ export function expandSlideToVirtualItems(slide: TvSlideItem): VirtualTvItem[] {
   ];
 }
 
+export function parseTimeToMinutes(hhmm: string | undefined | null, fallbackMinutes: number): number {
+  if (!hhmm || typeof hhmm !== 'string') return fallbackMinutes;
+  const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(hhmm.trim());
+  if (!match) return fallbackMinutes;
+  return Number(match[1]) * 60 + Number(match[2]);
+}
+
+export function isWithinTvActiveHours(
+  slideshow: TvSlideshowConfig | undefined | null,
+  now: Date = new Date()
+): boolean {
+  if (!slideshow || !slideshow.activeHoursEnabled) return true;
+  const activeDays = Array.isArray(slideshow.activeDays)
+    ? slideshow.activeDays
+    : [1, 2, 3, 4, 5, 6, 0];
+  const fromMin = parseTimeToMinutes(slideshow.activeFromTime, 7 * 60);
+  const toMin = parseTimeToMinutes(slideshow.activeToTime, 18 * 60);
+  const today = now.getDay();
+
+  // Cała doba dla wybranych dni tygodnia
+  if (fromMin === toMin) {
+    return activeDays.includes(today);
+  }
+
+  const nowMin = now.getHours() * 60 + now.getMinutes();
+  if (fromMin < toMin) {
+    return activeDays.includes(today) && nowMin >= fromMin && nowMin < toMin;
+  }
+
+  // Okno nocne przechodzące przez północ (np. 20:00 - 06:00):
+  // od fromMin do 23:59 dotyczy dnia dzisiejszego, a od 00:00 do toMin jest kontynuacją wczorajszej zmiany
+  if (nowMin >= fromMin) {
+    return activeDays.includes(today);
+  }
+  if (nowMin < toMin) {
+    const yesterday = (today + 6) % 7;
+    return activeDays.includes(yesterday);
+  }
+  return false;
+}
+
 export function buildTvPlaylist(
   slideshow: TvSlideshowConfig | undefined | null,
   periodType: 'lesson' | 'break' | 'before_school' | 'after_school' | undefined,
@@ -77,9 +118,17 @@ export function buildTvPlaylist(
   activeSlides: TvSlideItem[];
   totalLoopSeconds: number;
   pinnedActive: boolean;
+  isOffHours: boolean;
+  offHoursShowClockBar?: boolean;
 } {
   if (!slideshow || !slideshow.enabled || slideshow.displayMode === 'bells_only') {
-    return { items: [], activeSlides: [], totalLoopSeconds: 0, pinnedActive: false };
+    return {
+      items: [],
+      activeSlides: [],
+      totalLoopSeconds: 0,
+      pinnedActive: false,
+      isOffHours: false,
+    };
   }
 
   // Pinned slide ("Pokaż teraz na TV") takes priority immediately
@@ -88,23 +137,104 @@ export function buildTvPlaylist(
     if (pinned) {
       const items = expandSlideToVirtualItems(pinned);
       const totalLoopSeconds = items.reduce((acc, i) => acc + i.durationSeconds, 0);
-      return { items, activeSlides: [pinned], totalLoopSeconds, pinnedActive: true };
+      return {
+        items,
+        activeSlides: [pinned],
+        totalLoopSeconds,
+        pinnedActive: true,
+        isOffHours: false,
+      };
     }
+  }
+
+  // Check active daily hours window (e.g. 07:00 - 18:00) -> otherwise display off-hours screen
+  if (!isWithinTvActiveHours(slideshow, now)) {
+    const fb = slideshow.offHoursFallback;
+    if (fb?.mode === 'file' && fb.mediaUrl && (fb.mediaType === 'image' || fb.mediaType === 'pdf')) {
+      const fallbackSlide: TvSlideItem = {
+        id: '__off_hours_file__',
+        title: fb.title?.trim() || 'Ekran po godzinach',
+        type: fb.mediaType,
+        enabled: true,
+        durationSeconds: Math.max(2, Math.round(fb.pageDurationSeconds || 15)),
+        mediaFilename: fb.mediaFilename,
+        mediaUrl: fb.mediaUrl,
+        pageCount: fb.mediaType === 'pdf' ? Math.max(1, Math.round(fb.pageCount || 1)) : undefined,
+        fitMode: fb.fitMode || 'contain',
+      };
+      const items = expandSlideToVirtualItems(fallbackSlide);
+      const totalLoopSeconds = items.reduce((acc, i) => acc + i.durationSeconds, 0);
+      return {
+        items,
+        activeSlides: [fallbackSlide],
+        totalLoopSeconds,
+        pinnedActive: false,
+        isOffHours: true,
+        offHoursShowClockBar: fb.showClockBar !== false,
+      };
+    }
+
+    if (fb?.mode === 'url' && isSafeHttpUrl(fb.url)) {
+      const fallbackSlide: TvSlideItem = {
+        id: '__off_hours_url__',
+        title: fb.title?.trim() || 'Ekran po godzinach',
+        type: 'url',
+        enabled: true,
+        durationSeconds: 60,
+        url: fb.url,
+      };
+      const items = expandSlideToVirtualItems(fallbackSlide);
+      return {
+        items,
+        activeSlides: [fallbackSlide],
+        totalLoopSeconds: 60,
+        pinnedActive: false,
+        isOffHours: true,
+        offHoursShowClockBar: fb.showClockBar !== false,
+      };
+    }
+
+    return {
+      items: [],
+      activeSlides: [],
+      totalLoopSeconds: 0,
+      pinnedActive: false,
+      isOffHours: true,
+      offHoursShowClockBar: false,
+    };
   }
 
   // Respect "showDuring" setting relative to school bell schedule
   if (slideshow.showDuring === 'breaks_only' && periodType !== 'break') {
-    return { items: [], activeSlides: [], totalLoopSeconds: 0, pinnedActive: false };
+    return {
+      items: [],
+      activeSlides: [],
+      totalLoopSeconds: 0,
+      pinnedActive: false,
+      isOffHours: false,
+    };
   }
   if (slideshow.showDuring === 'outside_lessons' && periodType === 'lesson') {
-    return { items: [], activeSlides: [], totalLoopSeconds: 0, pinnedActive: false };
+    return {
+      items: [],
+      activeSlides: [],
+      totalLoopSeconds: 0,
+      pinnedActive: false,
+      isOffHours: false,
+    };
   }
 
   const activeSlides = slideshow.slides.filter(
     (s) => getSlideScheduleStatus(s, now) === 'active'
   );
   if (activeSlides.length === 0) {
-    return { items: [], activeSlides: [], totalLoopSeconds: 0, pinnedActive: false };
+    return {
+      items: [],
+      activeSlides: [],
+      totalLoopSeconds: 0,
+      pinnedActive: false,
+      isOffHours: false,
+    };
   }
 
   const expandedSlides: VirtualTvItem[] = [];
@@ -123,7 +253,7 @@ export function buildTvPlaylist(
   items.push(...expandedSlides);
 
   const totalLoopSeconds = items.reduce((acc, item) => acc + item.durationSeconds, 0);
-  return { items, activeSlides, totalLoopSeconds, pinnedActive: false };
+  return { items, activeSlides, totalLoopSeconds, pinnedActive: false, isOffHours: false };
 }
 
 export function isSafeHttpUrl(rawUrl: string | undefined | null): boolean {

@@ -41,6 +41,8 @@ import {
   TvDateFormat,
   TvDisplayConfig,
   TvDisplayMode,
+  TvOffHoursFallback,
+  TvOffHoursMode,
   TvPublicData,
   TvShowDuring,
   TvSlideBarPosition,
@@ -3534,6 +3536,82 @@ function sanitizeTvSlideshowConfig(raw: unknown): { ok: true; value: TvSlideshow
   const pinnedSlideId =
     pinnedRaw && sanitizedSlides.some((sl) => sl.id === pinnedRaw) ? pinnedRaw : null;
 
+  const timeRegex = /^([01]\d|2[0-3]):[0-5]\d$/;
+  const activeHoursEnabled = Boolean(src.activeHoursEnabled);
+  const validDaySet = new Set<number>([0, 1, 2, 3, 4, 5, 6]);
+  const dayOrder = [1, 2, 3, 4, 5, 6, 0];
+  let activeDays: number[] = [...(DEFAULT_TV_SLIDESHOW_CONFIG.activeDays || [1, 2, 3, 4, 5, 6, 0])];
+  if (Array.isArray(src.activeDays)) {
+    const picked = new Set<number>();
+    for (const d of src.activeDays) {
+      const n = Number(d);
+      if (Number.isInteger(n) && validDaySet.has(n)) {
+        picked.add(n);
+      }
+    }
+    activeDays = dayOrder.filter((d) => picked.has(d));
+  }
+  const activeFromTime =
+    typeof src.activeFromTime === 'string' && timeRegex.test(src.activeFromTime.trim())
+      ? src.activeFromTime.trim()
+      : DEFAULT_TV_SLIDESHOW_CONFIG.activeFromTime || '07:00';
+  const activeToTime =
+    typeof src.activeToTime === 'string' && timeRegex.test(src.activeToTime.trim())
+      ? src.activeToTime.trim()
+      : DEFAULT_TV_SLIDESHOW_CONFIG.activeToTime || '18:00';
+
+  const validOffModes: TvOffHoursMode[] = ['bells', 'file', 'url'];
+  const rawOff =
+    src.offHoursFallback && typeof src.offHoursFallback === 'object' && !Array.isArray(src.offHoursFallback)
+      ? (src.offHoursFallback as Record<string, unknown>)
+      : {};
+  const offMode: TvOffHoursMode = validOffModes.includes(rawOff.mode as TvOffHoursMode)
+    ? (rawOff.mode as TvOffHoursMode)
+    : 'bells';
+  const offPageDurNum = Number(rawOff.pageDurationSeconds);
+  const offHoursFallback: TvOffHoursFallback = {
+    mode: offMode,
+    fitMode: validFits.includes(rawOff.fitMode as TvSlideFitMode)
+      ? (rawOff.fitMode as TvSlideFitMode)
+      : 'contain',
+    pageDurationSeconds: Number.isFinite(offPageDurNum)
+      ? Math.min(3600, Math.max(2, Math.round(offPageDurNum)))
+      : 15,
+    showClockBar: typeof rawOff.showClockBar === 'boolean' ? rawOff.showClockBar : true,
+    title: sanitizeTvText(rawOff.title, 'Ekran po godzinach', 140) || 'Ekran po godzinach',
+  };
+
+  if (offMode === 'file') {
+    const safeBase =
+      typeof rawOff.mediaFilename === 'string'
+        ? path.basename(rawOff.mediaFilename.trim())
+        : typeof rawOff.mediaUrl === 'string'
+        ? path.basename(rawOff.mediaUrl.trim())
+        : '';
+    if (safeBase && /^[a-zA-Z0-9._-]+$/.test(safeBase)) {
+      const mType = rawOff.mediaType === 'pdf' || safeBase.toLowerCase().endsWith('.pdf') ? 'pdf' : 'image';
+      offHoursFallback.mediaType = mType;
+      offHoursFallback.mediaFilename = safeBase;
+      offHoursFallback.mediaUrl = `/tv-media/${safeBase}`;
+      if (mType === 'pdf') {
+        const pNum = Number(rawOff.pageCount);
+        offHoursFallback.pageCount = Number.isFinite(pNum) ? Math.min(500, Math.max(1, Math.round(pNum))) : 1;
+      }
+    }
+  } else if (offMode === 'url') {
+    const rawOffUrl = typeof rawOff.url === 'string' ? rawOff.url.trim() : '';
+    if (rawOffUrl) {
+      const validOffUrl = validateHttpUrl(rawOffUrl);
+      if (!validOffUrl) {
+        return {
+          ok: false,
+          error: 'Adres URL dla ekranu po godzinach musi zaczynać się od http:// lub https://.',
+        };
+      }
+      offHoursFallback.url = validOffUrl;
+    }
+  }
+
   return {
     ok: true,
     value: {
@@ -3541,6 +3619,11 @@ function sanitizeTvSlideshowConfig(raw: unknown): { ok: true; value: TvSlideshow
       displayMode,
       bellsDurationSeconds,
       showDuring,
+      activeHoursEnabled,
+      activeDays,
+      activeFromTime,
+      activeToTime,
+      offHoursFallback,
       showClockBarOnSlides:
         typeof src.showClockBarOnSlides === 'boolean'
           ? src.showClockBarOnSlides
@@ -3619,16 +3702,22 @@ app.post('/api/config', requireAuth, (req: AuthenticatedRequest, res: Response) 
       if (!sanitizedShow.ok) {
         return res.status(400).json({ success: false, error: sanitizedShow.error });
       }
-      const prevFiles = new Set(
-        (config.tvSlideshow?.slides || [])
+      const prevFiles = new Set([
+        ...(config.tvSlideshow?.slides || [])
           .map((s) => s.mediaFilename)
-          .filter((f): f is string => Boolean(f))
-      );
-      const nextFiles = new Set(
-        sanitizedShow.value.slides
+          .filter((f): f is string => Boolean(f)),
+        ...(config.tvSlideshow?.offHoursFallback?.mediaFilename
+          ? [config.tvSlideshow.offHoursFallback.mediaFilename]
+          : []),
+      ]);
+      const nextFiles = new Set([
+        ...sanitizedShow.value.slides
           .map((s) => s.mediaFilename)
-          .filter((f): f is string => Boolean(f))
-      );
+          .filter((f): f is string => Boolean(f)),
+        ...(sanitizedShow.value.offHoursFallback?.mediaFilename
+          ? [sanitizedShow.value.offHoursFallback.mediaFilename]
+          : []),
+      ]);
       removedMediaFiles = Array.from(prevFiles).filter((f) => !nextFiles.has(f));
       incoming.tvSlideshow = sanitizedShow.value;
     }
@@ -3883,7 +3972,9 @@ app.delete('/api/tv-show/media/:filename', requireAnyPermission(['tv_show_edit',
   if (!safeBase || !/^[a-zA-Z0-9._-]+$/.test(safeBase)) {
     return res.status(400).json({ success: false, error: 'Nieprawidłowa nazwa pliku.' });
   }
-  const stillUsed = (config.tvSlideshow?.slides || []).some((s) => s.mediaFilename === safeBase);
+  const stillUsed =
+    (config.tvSlideshow?.slides || []).some((s) => s.mediaFilename === safeBase) ||
+    config.tvSlideshow?.offHoursFallback?.mediaFilename === safeBase;
   if (stillUsed) {
     return res.json({ success: true, skipped: true });
   }
