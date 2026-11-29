@@ -5032,9 +5032,9 @@ echo "=== [1/5] Aktualizacja repozytoriow Debian 13 i instalacja zaleznosci ==="
 apt-get update
 apt-get install -y curl wget git alsa-utils mpv pulseaudio libasound2-dev
 
-echo "=== [2/5] Instalacja srodowiska Node.js LTS ==="
+echo "=== [2/5] Instalacja srodowiska Node.js LTS (22+) ==="
 if ! command -v node >/dev/null 2>&1; then
-  curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
+  curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
   apt-get install -y nodejs
 fi
 node -v
@@ -5146,11 +5146,11 @@ function runStreamingUpdateCommand(
     let timedOut = false;
 
     const pushLine = (line: string) => {
-      const cleaned = line.replace(/\r/g, '').trim();
+      const cleaned = stripAnsiEscapeCodes(line).replace(/\r/g, '').trim();
       if (!cleaned) return;
       const truncated = cleaned.length > 260 ? `${cleaned.slice(0, 260)}...` : cleaned;
       tailLines.push(truncated);
-      if (tailLines.length > 25) tailLines.shift();
+      if (tailLines.length > 50) tailLines.shift();
       appendUpdateLog(truncated);
     };
 
@@ -5885,19 +5885,41 @@ async function startDebianUpdateJob(target: 'all' | 'app' | 'system') {
 
         const nextPkgHash = getFileSha256IfExists('package.json');
         const nextLockHash = getFileSha256IfExists('package-lock.json');
+        const missingPkgDependencies = (() => {
+          try {
+            const pkgPath = path.resolve(process.cwd(), 'package.json');
+            if (!fs.existsSync(pkgPath)) return ['package.json'];
+            const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
+            const deps = Object.keys(pkg?.dependencies || {});
+            return deps.filter(
+              (depName) => !fs.existsSync(path.resolve(process.cwd(), 'node_modules', ...depName.split('/')))
+            );
+          } catch {
+            return [];
+          }
+        })();
         const missingCoreRuntime =
+          missingPkgDependencies.length > 0 ||
           !fs.existsSync(path.resolve(process.cwd(), 'node_modules', 'tsx')) ||
           !fs.existsSync(path.resolve(process.cwd(), 'node_modules', 'vite'));
         const depsChanged =
           missingCoreRuntime || prevPkgHash !== nextPkgHash || prevLockHash !== nextLockHash;
 
-        if (appFilesChanged && depsChanged) {
-          appendUpdateLog('Aktualizacja zależności npm (pełna synchronizacja pakietów)...');
+        let didRunNpmInstall = false;
+        if ((appFilesChanged && depsChanged) || missingCoreRuntime) {
+          if (missingPkgDependencies.length > 0) {
+            appendUpdateLog(
+              `Wykryto brakujące pakiety w node_modules (${missingPkgDependencies.slice(0, 5).join(', ')}${missingPkgDependencies.length > 5 ? '...' : ''}) — uruchamiam npm install...`
+            );
+          } else {
+            appendUpdateLog('Aktualizacja zależności npm (pełna synchronizacja pakietów)...');
+          }
           const npmInst = await runStreamingUpdateCommand(
             'npm',
             ['install', '--no-audit', '--no-fund', '--legacy-peer-deps'],
             600000
           );
+          didRunNpmInstall = true;
           if (!npmInst.ok) {
             const details = npmInst.errorMessage || npmInst.tailOutput || 'nieznany błąd';
             throw new Error(`Błąd npm install: ${details}`);
@@ -5907,13 +5929,64 @@ async function startDebianUpdateJob(target: 'all' | 'app' | 'system') {
           appendUpdateLog('Pliki zależności (package.json) nie uległy zmianie — pomijam npm install.');
         }
 
-        appendUpdateLog('Przebudowywanie panelu produkcyjnego (npm run build)...');
-        const buildRes = await runStreamingUpdateCommand('npm', ['run', 'build'], 300000);
-        if (!buildRes.ok) {
-          const details = buildRes.errorMessage || buildRes.tailOutput || 'nieznany błąd';
-          throw new Error(`Błąd budowania aplikacji: ${details}`);
+        const distDir = path.resolve(process.cwd(), 'dist');
+        const distBackupDir = path.join(
+          os.tmpdir(),
+          `zsmebell-dist-backup-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`
+        );
+        let hasDistBackup = false;
+        if (fs.existsSync(path.join(distDir, 'index.html'))) {
+          try {
+            fs.cpSync(distDir, distBackupDir, { recursive: true });
+            hasDistBackup = true;
+          } catch {}
         }
-        appendUpdateLog('Panel WWW zbudowany pomyślnie.');
+
+        try {
+          appendUpdateLog('Przebudowywanie panelu produkcyjnego (npm run build)...');
+          let buildRes = await runStreamingUpdateCommand('npm', ['run', 'build'], 300000);
+
+          if (!buildRes.ok && !didRunNpmInstall) {
+            appendUpdateLog(
+              'Budowanie nie powiodło się — wykonuję naprawczą synchronizację pakietów (npm install) i ponawiam próbę...'
+            );
+            const repairInst = await runStreamingUpdateCommand(
+              'npm',
+              ['install', '--no-audit', '--no-fund', '--legacy-peer-deps'],
+              600000
+            );
+            didRunNpmInstall = true;
+            if (repairInst.ok) {
+              buildRes = await runStreamingUpdateCommand('npm', ['run', 'build'], 300000);
+            } else {
+              appendUpdateLog(`Naprawczy npm install nie powiódł się: ${repairInst.errorMessage || 'błąd'}`);
+            }
+          }
+
+          if (!buildRes.ok) {
+            if (hasDistBackup && fs.existsSync(distBackupDir)) {
+              try {
+                fs.rmSync(distDir, { recursive: true, force: true });
+                fs.cpSync(distBackupDir, distDir, { recursive: true });
+                appendUpdateLog('Przywrócono poprzednią działającą wersję panelu (dist/) — strona WWW pozostaje aktywna.');
+              } catch {}
+            }
+            const meaningfulLines = (buildRes.tailOutput || '')
+              .split('\n')
+              .filter((l) => l && !/^\s*at\s+/.test(l) && !/^\s*errors:\s*\[Getter\/Setter\]/.test(l) && l !== '}')
+              .slice(-6)
+              .join(' | ');
+            const details = meaningfulLines || buildRes.errorMessage || 'nieznany błąd';
+            throw new Error(`Błąd budowania aplikacji: ${details}`);
+          }
+          appendUpdateLog('Panel WWW zbudowany pomyślnie.');
+        } finally {
+          if (hasDistBackup && fs.existsSync(distBackupDir)) {
+            try {
+              fs.rmSync(distBackupDir, { recursive: true, force: true });
+            } catch {}
+          }
+        }
       } else {
         appendUpdateLog('Brak skonfigurowanego zdalnego repozytorium Git — wklej link repozytorium w sekcji konfiguracji powyżej.');
       }
@@ -7136,12 +7209,40 @@ async function startServer() {
     if (isProduction) {
       console.warn('[ZSMEBellController] Brak zbudowanego pliku dist/index.html — uruchamiam tymczasowo tryb Vite. Wykonaj: npm run build');
     }
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
+    try {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: {
+          middlewareMode: true,
+          ...(isProduction ? { hmr: false, watch: null } : {}),
+        },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } catch (viteErr: any) {
+      const errMsg = viteErr?.message || String(viteErr);
+      console.error('[ZSMEBellController] Nie udało się uruchomić awaryjnego trybu Vite:', errMsg);
+      app.get('*', (req: Request, res: Response, next: NextFunction) => {
+        if (
+          req.path.startsWith('/api/') ||
+          req.path.startsWith('/sounds/') ||
+          req.path.startsWith('/tv-media/')
+        ) {
+          return next();
+        }
+        res.status(503).type('html').send(`<!doctype html>
+<html lang="pl">
+<head><meta charset="utf-8"><title>ZSMEBellController - Wymagana odbudowa panelu</title></head>
+<body style="font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;padding:40px;max-width:720px;margin:0 auto;line-height:1.6;">
+  <h1 style="color:#fbbf24;margin-bottom:8px;">ZSMEBellController — Wymagana odbudowa panelu WWW</h1>
+  <p>Harmonogram dzwonków w tle nadal działa, ale brak zbudowanego folderu <code>dist/</code> i tryb awaryjny Vite zgłosił błąd:</p>
+  <pre style="background:#020617;border:1px solid #334155;padding:14px;border-radius:8px;overflow:auto;color:#fda4af;">${errMsg.replace(/[<>&]/g, (c: string) => (({ '<': '&lt;', '>': '&gt;', '&': '&amp;' } as Record<string, string>)[c] || c))}</pre>
+  <p>Wykonaj na serwerze Debian polecenie naprawcze:</p>
+  <pre style="background:#020617;border:1px solid #334155;padding:14px;border-radius:8px;overflow:auto;color:#86efac;">cd /opt/harmonia-bell &amp;&amp; npm install --no-audit --no-fund --legacy-peer-deps &amp;&amp; npm run build &amp;&amp; systemctl restart harmoniabell.service</pre>
+</body>
+</html>`);
+      });
+    }
   } else {
     app.use(express.static(distPath));
     app.get('*', (_req: Request, res: Response) => {
