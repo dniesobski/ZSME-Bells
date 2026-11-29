@@ -3987,6 +3987,82 @@ app.delete('/api/tv-show/media/:filename', requireAnyPermission(['tv_show_edit',
   res.json({ success: true });
 });
 
+app.post(
+  '/api/tv-show/check-url',
+  requireAnyPermission(['tv_show_edit', 'volume_edit']),
+  async (req: Request, res: Response) => {
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    const valid = validateHttpUrl(rawUrl);
+    if (!valid) {
+      return res.status(400).json({
+        success: false,
+        error: 'Podaj prawidłowy adres URL zaczynający się od http:// lub https://.',
+      });
+    }
+
+    try {
+      const { response, finalUrl } = await fetchWithSafeRedirects(valid, 5000, 3);
+      void response.body?.cancel();
+
+      const xfo = (response.headers.get('x-frame-options') || '').trim();
+      const csp = response.headers.get('content-security-policy') || '';
+      const faMatch = /(?:^|;)\s*frame-ancestors\s+([^;]+)/i.exec(csp);
+      const frameAncestors = faMatch ? faMatch[1].trim() : '';
+
+      let embeddable = true;
+      let reason = '';
+
+      if (xfo) {
+        embeddable = false;
+        reason = `Serwer docelowy blokuje osadzanie w ramce (nagłówek X-Frame-Options: ${xfo}). Przeglądarka na ekranie TV odmówi wyświetlenia tej strony.`;
+      } else if (frameAncestors) {
+        const tokens = frameAncestors.split(/\s+/).map((t) => t.toLowerCase());
+        const allowsWildcard = tokens.includes('*');
+        if (!allowsWildcard) {
+          embeddable = false;
+          reason = `Serwer docelowy ogranicza osadzanie polityką CSP (frame-ancestors ${frameAncestors}). Przeglądarka na ekranie TV zablokuje tę stronę.`;
+        }
+      } else if (response.status >= 400) {
+        embeddable = false;
+        reason = `Strona odpowiedziała błędem HTTP ${response.status}.`;
+      }
+
+      return res.json({
+        success: true,
+        checked: true,
+        embeddable,
+        status: response.status,
+        finalUrl,
+        xFrameOptions: xfo || undefined,
+        frameAncestors: frameAncestors || undefined,
+        reason: reason || 'Strona nie zgłasza nagłówków blokujących ramkę (iframe).',
+      });
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      if (
+        msg.includes('Lokalne') ||
+        msg.includes('Prywatne') ||
+        msg.includes('wewnętrzne') ||
+        msg.includes('lokalny')
+      ) {
+        return res.json({
+          success: true,
+          checked: false,
+          embeddable: true,
+          reason:
+            'Adres wskazuje na sieć lokalną — automatyczna weryfikacja z serwera została pominięta; sprawdź podgląd bezpośrednio poniżej.',
+        });
+      }
+      return res.json({
+        success: true,
+        checked: false,
+        embeddable: false,
+        reason: `Nie udało się połączyć z adresem docelowym (${msg || 'błąd sieci / limit czasu'}).`,
+      });
+    }
+  }
+);
+
 // 7b. Remote Web Directory Browser, Downloader & Sync (Protected + SSRF/Path hardened)
 const ALLOWED_REMOTE_AUDIO_EXTS = new Set(['.mp3', '.wav', '.ogg', '.flac', '.m4a', '.aac']);
 const MAX_REMOTE_AUDIO_BYTES = 25 * 1024 * 1024;

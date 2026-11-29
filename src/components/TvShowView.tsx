@@ -221,6 +221,12 @@ export const TvShowView: React.FC<TvShowViewProps> = ({
   const [isUploadingOffHours, setIsUploadingOffHours] = useState(false);
   const [offHoursShowUrlTest, setOffHoursShowUrlTest] = useState(false);
   const [offHoursError, setOffHoursError] = useState<string | null>(null);
+  const [offHoursUrlCheck, setOffHoursUrlCheck] = useState<{
+    loading: boolean;
+    embeddable?: boolean;
+    reason?: string;
+    checkedUrl?: string;
+  }>({ loading: false });
 
   // Creator Form State
   const [creatorKind, setCreatorKind] = useState<CreatorKind>('file');
@@ -241,6 +247,12 @@ export const TvShowView: React.FC<TvShowViewProps> = ({
   // URL Slide State
   const [urlInput, setUrlInput] = useState('');
   const [showUrlTestFrame, setShowUrlTestFrame] = useState(false);
+  const [creatorUrlCheck, setCreatorUrlCheck] = useState<{
+    loading: boolean;
+    embeddable?: boolean;
+    reason?: string;
+    checkedUrl?: string;
+  }>({ loading: false });
 
   // Announcement Slide State
   const [textTitleInput, setTextTitleInput] = useState('');
@@ -301,6 +313,9 @@ export const TvShowView: React.FC<TvShowViewProps> = ({
 
   const updateOffHours = (patch: Partial<TvOffHoursFallback>) => {
     setOffHoursError(null);
+    if ('url' in patch) {
+      setOffHoursUrlCheck({ loading: false });
+    }
     setSlideshow((prev) => ({
       ...prev,
       offHoursFallback: {
@@ -314,6 +329,41 @@ export const TvShowView: React.FC<TvShowViewProps> = ({
       },
     }));
     setHasUnsavedSettings(true);
+  };
+
+  const runUrlEmbedCheck = async (
+    targetUrl: string,
+    target: 'offHours' | 'creator'
+  ) => {
+    const trimmed = targetUrl.trim();
+    if (!isSafeHttpUrl(trimmed)) return;
+    const setState = target === 'offHours' ? setOffHoursUrlCheck : setCreatorUrlCheck;
+    setState({ loading: true, checkedUrl: trimmed });
+    try {
+      const res = await apiFetch('/api/tv-show/check-url', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: trimmed }),
+      });
+      const data = await res.json();
+      if (data?.success) {
+        setState({
+          loading: false,
+          embeddable: Boolean(data.embeddable),
+          reason: data.reason || '',
+          checkedUrl: trimmed,
+        });
+      } else {
+        setState({
+          loading: false,
+          embeddable: false,
+          reason: data?.error || 'Nie udało się zweryfikować adresu URL.',
+          checkedUrl: trimmed,
+        });
+      }
+    } catch {
+      setState({ loading: false, checkedUrl: trimmed });
+    }
   };
 
   const validateOffHoursBeforeSave = (cfg: TvSlideshowConfig): boolean => {
@@ -1413,11 +1463,30 @@ export const TvShowView: React.FC<TvShowViewProps> = ({
                       <div className="flex flex-wrap items-center gap-3">
                         <button
                           type="button"
-                          onClick={() => setOffHoursShowUrlTest((prev) => !prev)}
+                          onClick={() => {
+                            const nextOpen = !offHoursShowUrlTest;
+                            setOffHoursShowUrlTest(nextOpen);
+                            if (nextOpen && offHoursCfg.url) {
+                              void runUrlEmbedCheck(offHoursCfg.url, 'offHours');
+                            }
+                          }}
                           className="text-[11px] text-amber-300 hover:underline flex items-center gap-1 cursor-pointer"
                         >
                           <Eye className="w-3.5 h-3.5" />
                           <span>{offHoursShowUrlTest ? 'Ukryj podgląd URL' : 'Przetestuj osadzanie URL poniżej'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => offHoursCfg.url && void runUrlEmbedCheck(offHoursCfg.url, 'offHours')}
+                          disabled={offHoursUrlCheck.loading}
+                          className="text-[11px] text-sky-300 hover:underline flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                        >
+                          {offHoursUrlCheck.loading ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Globe className="w-3.5 h-3.5" />
+                          )}
+                          <span>Sprawdź nagłówki strony</span>
                         </button>
                         <button
                           type="button"
@@ -1438,6 +1507,36 @@ export const TvShowView: React.FC<TvShowViewProps> = ({
                           <span>Pełny podgląd w oknie</span>
                         </button>
                       </div>
+
+                      {typeof window !== 'undefined' &&
+                        window.location.protocol === 'https:' &&
+                        offHoursCfg.url?.trim().toLowerCase().startsWith('http://') && (
+                          <div className="p-2.5 rounded-lg bg-amber-950/60 border border-amber-700/80 text-[11px] text-amber-200 flex items-start gap-2">
+                            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                            <span>
+                              Panel działa po HTTPS, a podany adres zaczyna się od http:// — przeglądarka może zablokować zawartość mieszaną (Mixed Content).
+                            </span>
+                          </div>
+                        )}
+
+                      {!offHoursUrlCheck.loading &&
+                        offHoursUrlCheck.checkedUrl === offHoursCfg.url?.trim() &&
+                        offHoursUrlCheck.reason && (
+                          <div
+                            className={`p-2.5 rounded-lg border text-[11px] flex items-start gap-2 ${
+                              offHoursUrlCheck.embeddable === false
+                                ? 'bg-rose-950/60 border-rose-700/80 text-rose-200'
+                                : 'bg-emerald-950/40 border-emerald-700/70 text-emerald-200'
+                            }`}
+                          >
+                            {offHoursUrlCheck.embeddable === false ? (
+                              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                            ) : (
+                              <Check className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                            )}
+                            <span>{offHoursUrlCheck.reason}</span>
+                          </div>
+                        )}
 
                       {offHoursShowUrlTest && (
                         <div className="rounded-lg border border-slate-700 bg-slate-950 overflow-hidden h-44">
@@ -1628,12 +1727,15 @@ export const TvShowView: React.FC<TvShowViewProps> = ({
                     type="url"
                     required
                     value={urlInput}
-                    onChange={(e) => setUrlInput(e.target.value)}
+                    onChange={(e) => {
+                      setUrlInput(e.target.value);
+                      setCreatorUrlCheck({ loading: false });
+                    }}
                     placeholder="https://twojaszkola.pl/plan-zajec"
                     className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-amber-200 font-mono focus:outline-none focus:border-amber-400"
                   />
                   <p className="text-[11px] text-slate-400 mt-1">
-                    Strona zostanie osadzona w pełnoekranowej ramce na TV (wymagany brak blokady X-Frame-Options po stronie serwera docelowego).
+                    Strona zostanie osadzona w pełnoekranowej ramce na TV (wymagany brak blokady X-Frame-Options / CSP frame-ancestors po stronie serwera docelowego).
                   </p>
                 </div>
 
@@ -1650,14 +1752,54 @@ export const TvShowView: React.FC<TvShowViewProps> = ({
 
                 {isSafeHttpUrl(urlInput) && (
                   <div className="space-y-2">
-                    <button
-                      type="button"
-                      onClick={() => setShowUrlTestFrame((prev) => !prev)}
-                      className="text-[11px] text-amber-300 hover:underline flex items-center gap-1 cursor-pointer"
-                    >
-                      <Eye className="w-3.5 h-3.5" />
-                      <span>{showUrlTestFrame ? 'Ukryj testowy podgląd URL' : 'Przetestuj osadzanie URL poniżej'}</span>
-                    </button>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const nextOpen = !showUrlTestFrame;
+                          setShowUrlTestFrame(nextOpen);
+                          if (nextOpen) {
+                            void runUrlEmbedCheck(urlInput, 'creator');
+                          }
+                        }}
+                        className="text-[11px] text-amber-300 hover:underline flex items-center gap-1 cursor-pointer"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                        <span>{showUrlTestFrame ? 'Ukryj testowy podgląd URL' : 'Przetestuj osadzanie URL poniżej'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void runUrlEmbedCheck(urlInput, 'creator')}
+                        disabled={creatorUrlCheck.loading}
+                        className="text-[11px] text-sky-300 hover:underline flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                      >
+                        {creatorUrlCheck.loading ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Globe className="w-3.5 h-3.5" />
+                        )}
+                        <span>Sprawdź nagłówki strony</span>
+                      </button>
+                    </div>
+
+                    {!creatorUrlCheck.loading &&
+                      creatorUrlCheck.checkedUrl === urlInput.trim() &&
+                      creatorUrlCheck.reason && (
+                        <div
+                          className={`p-2.5 rounded-lg border text-[11px] flex items-start gap-2 ${
+                            creatorUrlCheck.embeddable === false
+                              ? 'bg-rose-950/60 border-rose-700/80 text-rose-200'
+                              : 'bg-emerald-950/40 border-emerald-700/70 text-emerald-200'
+                          }`}
+                        >
+                          {creatorUrlCheck.embeddable === false ? (
+                            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                          ) : (
+                            <Check className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                          )}
+                          <span>{creatorUrlCheck.reason}</span>
+                        </div>
+                      )}
 
                     {showUrlTestFrame && (
                       <div className="rounded-lg border border-slate-700 bg-slate-950 overflow-hidden h-44">
