@@ -73,6 +73,7 @@ export const DEFAULT_TV_SLIDESHOW_CONFIG: TvSlideshowConfig = {
   },
   showClockBarOnSlides: true,
   showSlideProgress: true,
+  showSlideTitle: true,
   transition: 'fade',
   pinnedSlideId: null,
   slides: [],

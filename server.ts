@@ -3632,6 +3632,12 @@ function sanitizeTvSlideshowConfig(raw: unknown): { ok: true; value: TvSlideshow
         typeof src.showSlideProgress === 'boolean'
           ? src.showSlideProgress
           : DEFAULT_TV_SLIDESHOW_CONFIG.showSlideProgress,
+      showSlideTitle:
+        typeof src.showSlideTitle === 'boolean'
+          ? src.showSlideTitle
+          : typeof src.showSlideProgress === 'boolean'
+          ? src.showSlideProgress
+          : DEFAULT_TV_SLIDESHOW_CONFIG.showSlideTitle ?? true,
       transition: src.transition === 'none' ? 'none' : 'fade',
       pinnedSlideId,
       updatedAt: new Date().toISOString(),

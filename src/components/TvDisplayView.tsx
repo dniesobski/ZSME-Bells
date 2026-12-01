@@ -482,6 +482,10 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({
     const showClockBar = playlist.isOffHours
       ? playlist.offHoursShowClockBar !== false
       : tvSlideshow.showClockBarOnSlides && tvSlideshow.displayMode !== 'slides_only';
+    const showSlideTitleBadge =
+      typeof tvSlideshow.showSlideTitle === 'boolean'
+        ? tvSlideshow.showSlideTitle
+        : tvSlideshow.showSlideProgress;
     const progressPct = Math.min(
       100,
       Math.max(0, (elapsedSec / Math.max(1, currentVirtualItem.durationSeconds)) * 100)
@@ -653,16 +657,12 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({
           }`}
         >
           {activeSlide.type === 'image' && activeSlide.mediaUrl && (
-            <div
-              className={`w-full h-full flex items-center justify-center ${
-                activeSlide.fitMode === 'cover' ? '' : 'p-2 sm:p-4'
-              }`}
-            >
+            <div className="absolute inset-0 w-full h-full flex items-center justify-center">
               <img
                 src={activeSlide.mediaUrl}
                 alt={activeSlide.title}
                 referrerPolicy="no-referrer"
-                className={`w-full h-full ${
+                className={`w-full h-full block ${
                   activeSlide.fitMode === 'cover' ? 'object-cover' : 'object-contain'
                 }`}
               />
@@ -670,11 +670,7 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({
           )}
 
           {activeSlide.type === 'pdf' && activeSlide.mediaUrl && (
-            <div
-              className={`w-full h-full ${
-                activeSlide.fitMode === 'cover' ? '' : 'p-2 sm:p-4'
-              }`}
-            >
+            <div className="absolute inset-0 w-full h-full">
               <PdfSlideCanvas
                 url={activeSlide.mediaUrl}
                 pageNumber={currentVirtualItem.pageNumber || 1}
@@ -689,7 +685,7 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({
               title={activeSlide.title}
               sandbox="allow-scripts allow-same-origin allow-forms allow-presentation"
               referrerPolicy="no-referrer"
-              className="w-full h-full border-0 bg-white"
+              className="absolute inset-0 w-full h-full border-0 bg-white"
             />
           )}
 
@@ -733,7 +729,7 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({
           )}
 
           {/* Subtle Top-Left Slide / PDF Page Indicator */}
-          {tvSlideshow.showSlideProgress && (
+          {showSlideTitleBadge && (
             <div
               className="absolute top-3 left-3 sm:top-4 sm:left-4 z-20 px-3 py-1.5 rounded-lg border backdrop-blur-md text-xs font-mono tabular-nums flex items-center gap-2 pointer-events-none"
               style={{

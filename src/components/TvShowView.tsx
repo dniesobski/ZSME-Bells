@@ -189,6 +189,12 @@ const normalizeSlideshowState = (raw?: Partial<TvSlideshowConfig>): TvSlideshowC
     : [...(DEFAULT_TV_SLIDESHOW_CONFIG.activeDays || TV_DAY_ORDER)],
   activeFromTime: raw?.activeFromTime || DEFAULT_TV_SLIDESHOW_CONFIG.activeFromTime || '07:00',
   activeToTime: raw?.activeToTime || DEFAULT_TV_SLIDESHOW_CONFIG.activeToTime || '18:00',
+  showSlideTitle:
+    typeof raw?.showSlideTitle === 'boolean'
+      ? raw.showSlideTitle
+      : typeof raw?.showSlideProgress === 'boolean'
+      ? raw.showSlideProgress
+      : DEFAULT_TV_SLIDESHOW_CONFIG.showSlideTitle ?? true,
   offHoursFallback: {
     ...DEFAULT_TV_SLIDESHOW_CONFIG.offHoursFallback,
     ...(raw?.offHoursFallback || {}),
@@ -1002,7 +1008,21 @@ export const TvShowView: React.FC<TvShowViewProps> = ({
               onChange={(e) => updateSettings({ showSlideProgress: e.target.checked })}
               className="w-4 h-4 rounded bg-slate-900 border-slate-700 text-amber-400 focus:ring-0"
             />
-            <span>Pokazuj pasek postępu slajdu i licznik stron (np. PDF str. 2/3)</span>
+            <span>Pokazuj pasek postępu czasu slajdu</span>
+          </label>
+
+          <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={
+                typeof slideshow.showSlideTitle === 'boolean'
+                  ? slideshow.showSlideTitle
+                  : slideshow.showSlideProgress
+              }
+              onChange={(e) => updateSettings({ showSlideTitle: e.target.checked })}
+              className="w-4 h-4 rounded bg-slate-900 border-slate-700 text-amber-400 focus:ring-0"
+            />
+            <span>Pokazuj nazwę slajdu i licznik stron (np. PDF str. 2/3)</span>
           </label>
         </div>
 
@@ -1392,7 +1412,7 @@ export const TvShowView: React.FC<TvShowViewProps> = ({
                             onChange={(e) => updateOffHours({ fitMode: e.target.value as TvSlideFitMode })}
                             className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-slate-100 text-xs"
                           >
-                            <option value="contain">Dopasuj cały widok (contain)</option>
+                            <option value="contain">Dopasuj do wysokości/szerokości (bez przycinania)</option>
                             <option value="cover">Wypełnij cały ekran (cover)</option>
                           </select>
                         </div>
@@ -1709,7 +1729,7 @@ export const TvShowView: React.FC<TvShowViewProps> = ({
                     onChange={(e) => setSlideFitMode(e.target.value as TvSlideFitMode)}
                     className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-slate-100 focus:outline-none focus:border-amber-400"
                   >
-                    <option value="contain">Dopasuj cały slajd (bez przycinania)</option>
+                    <option value="contain">Dopasuj do wysokości/szerokości (bez przycinania)</option>
                     <option value="cover">Wypełnij cały ekran (przytnij krawędzie)</option>
                   </select>
                 </div>
@@ -2681,7 +2701,7 @@ export const TvShowView: React.FC<TvShowViewProps> = ({
                       }
                       className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-slate-100"
                     >
-                      <option value="contain">Dopasuj w całości (contain)</option>
+                      <option value="contain">Dopasuj do wysokości/szerokości (bez przycinania)</option>
                       <option value="cover">Wypełnij ekran (cover)</option>
                     </select>
                   </div>
@@ -2793,9 +2813,9 @@ export const TvShowView: React.FC<TvShowViewProps> = ({
 
       {/* Live Slide Preview Modal */}
       {previewSlide && (
-        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="w-full max-w-4xl max-h-[92dvh] flex flex-col bg-slate-900 border border-slate-700 rounded-xl overflow-hidden shadow-2xl">
-            <div className="px-4 py-3 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4">
+          <div className="w-full max-w-6xl h-[88dvh] min-h-[340px] flex flex-col bg-slate-900 border border-slate-700 rounded-xl overflow-hidden shadow-2xl">
+            <div className="px-4 py-3 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
               <div className="flex items-center gap-2 text-white font-semibold">
                 <Eye className="w-4 h-4 text-amber-400" />
                 <span>Podgląd slajdu: {previewSlide.title}</span>
@@ -2852,31 +2872,26 @@ export const TvShowView: React.FC<TvShowViewProps> = ({
               </div>
             </div>
 
-            <div
-              className={`relative bg-slate-950 h-[62dvh] min-h-[280px] flex items-center justify-center overflow-hidden ${
-                previewSlide.fitMode === 'cover' &&
-                (previewSlide.type === 'image' || previewSlide.type === 'pdf')
-                  ? ''
-                  : 'p-3'
-              }`}
-            >
+            <div className="relative flex-1 min-h-0 w-full bg-slate-950 flex items-center justify-center overflow-hidden">
               {previewSlide.type === 'image' && previewSlide.mediaUrl && (
                 <img
                   src={previewSlide.mediaUrl}
                   alt={previewSlide.title}
                   referrerPolicy="no-referrer"
-                  className={`w-full h-full ${
+                  className={`w-full h-full block ${
                     previewSlide.fitMode === 'cover' ? 'object-cover' : 'object-contain'
                   }`}
                 />
               )}
 
               {previewSlide.type === 'pdf' && previewSlide.mediaUrl && (
-                <PdfSlideCanvas
-                  url={previewSlide.mediaUrl}
-                  pageNumber={previewPdfPage}
-                  fitMode={previewSlide.fitMode}
-                />
+                <div className="absolute inset-0 w-full h-full">
+                  <PdfSlideCanvas
+                    url={previewSlide.mediaUrl}
+                    pageNumber={previewPdfPage}
+                    fitMode={previewSlide.fitMode}
+                  />
+                </div>
               )}
 
               {previewSlide.type === 'url' && previewSlide.url && isSafeHttpUrl(previewSlide.url) && (
@@ -2885,37 +2900,39 @@ export const TvShowView: React.FC<TvShowViewProps> = ({
                   title={previewSlide.title}
                   sandbox="allow-scripts allow-same-origin allow-forms allow-presentation"
                   referrerPolicy="no-referrer"
-                  className="w-full h-full border-0 bg-white rounded"
+                  className="w-full h-full border-0 bg-white"
                 />
               )}
 
               {previewSlide.type === 'announcement' && (
-                <div
-                  className={`w-full h-full max-h-full overflow-y-auto rounded-xl border p-6 sm:p-8 flex flex-col items-center justify-center text-center space-y-4 ${
-                    (ANNOUNCEMENT_THEMES.find((t) => t.id === previewSlide.textTheme) ||
-                      ANNOUNCEMENT_THEMES[0]
-                    ).bg
-                  } ${
-                    (ANNOUNCEMENT_THEMES.find((t) => t.id === previewSlide.textTheme) ||
-                      ANNOUNCEMENT_THEMES[0]
-                    ).border
-                  }`}
-                >
-                  <Megaphone
-                    className={`w-10 h-10 shrink-0 ${
+                <div className="w-full h-full p-4 sm:p-6 flex items-center justify-center overflow-hidden">
+                  <div
+                    className={`w-full h-full max-h-full overflow-y-auto rounded-xl border p-6 sm:p-8 flex flex-col items-center justify-center text-center space-y-4 ${
                       (ANNOUNCEMENT_THEMES.find((t) => t.id === previewSlide.textTheme) ||
                         ANNOUNCEMENT_THEMES[0]
-                      ).accent
+                      ).bg
+                    } ${
+                      (ANNOUNCEMENT_THEMES.find((t) => t.id === previewSlide.textTheme) ||
+                        ANNOUNCEMENT_THEMES[0]
+                      ).border
                     }`}
-                  />
-                  <h4 className="text-xl sm:text-3xl font-extrabold text-white max-w-2xl text-balance">
-                    {previewSlide.textTitle || previewSlide.title}
-                  </h4>
-                  {previewSlide.textBody && (
-                    <p className="text-sm sm:text-lg text-slate-200 max-w-2xl whitespace-pre-wrap leading-relaxed">
-                      {previewSlide.textBody}
-                    </p>
-                  )}
+                  >
+                    <Megaphone
+                      className={`w-10 h-10 shrink-0 ${
+                        (ANNOUNCEMENT_THEMES.find((t) => t.id === previewSlide.textTheme) ||
+                          ANNOUNCEMENT_THEMES[0]
+                        ).accent
+                      }`}
+                    />
+                    <h4 className="text-xl sm:text-3xl font-extrabold text-white max-w-2xl text-balance">
+                      {previewSlide.textTitle || previewSlide.title}
+                    </h4>
+                    {previewSlide.textBody && (
+                      <p className="text-sm sm:text-lg text-slate-200 max-w-2xl whitespace-pre-wrap leading-relaxed">
+                        {previewSlide.textBody}
+                      </p>
+                    )}
+                  </div>
                 </div>
               )}
             </div>

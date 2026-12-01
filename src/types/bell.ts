@@ -225,6 +225,7 @@ export interface TvSlideshowConfig {
   offHoursFallback?: TvOffHoursFallback;
   showClockBarOnSlides: boolean;
   showSlideProgress: boolean;
+  showSlideTitle?: boolean;
   transition: 'fade' | 'none';
   pinnedSlideId?: string | null;
   updatedAt?: string;

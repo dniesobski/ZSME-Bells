@@ -165,7 +165,7 @@ export const PdfSlideCanvas: React.FC<PdfSlideCanvasProps> = ({
         <>
           <canvas
             ref={canvasRef}
-            className={`w-full h-full ${
+            className={`w-full h-full block ${
               fitMode === 'cover' ? 'object-cover' : 'object-contain'
             }`}
           />
