@@ -1,6 +1,7 @@
-import { TvSlideItem, TvSlideshowConfig } from '../types/bell';
+import { TvDisplayMode, TvSlideItem, TvSlideshowConfig, TvSpecialSchedule } from '../types/bell';
 
 export type SlideScheduleStatus = 'active' | 'scheduled' | 'expired' | 'disabled';
+export type SpecialScheduleStatus = 'active' | 'scheduled' | 'expired' | 'disabled';
 
 export interface VirtualTvItem {
   kind: 'bells' | 'slide';
@@ -30,6 +31,37 @@ export function getSlideScheduleStatus(slide: TvSlideItem, now: Date = new Date(
     return 'expired';
   }
   return 'active';
+}
+
+export function getSpecialScheduleStatus(
+  schedule: TvSpecialSchedule,
+  now: Date = new Date()
+): SpecialScheduleStatus {
+  if (!schedule.enabled) return 'disabled';
+  const start = (schedule.startAt || '').slice(0, 16);
+  const end = (schedule.endAt || '').slice(0, 16);
+  if (!start || !end || end <= start) return 'disabled';
+  const nowStr = formatLocalDateTimeInput(now);
+  if (nowStr < start) return 'scheduled';
+  if (nowStr >= end) return 'expired';
+  return 'active';
+}
+
+export function findActiveSpecialSchedule(
+  slideshow: TvSlideshowConfig | undefined | null,
+  now: Date = new Date()
+): { schedule: TvSpecialSchedule; activeSlides: TvSlideItem[] } | null {
+  if (!slideshow || !Array.isArray(slideshow.specialSchedules)) return null;
+  for (const sch of slideshow.specialSchedules) {
+    if (getSpecialScheduleStatus(sch, now) !== 'active') continue;
+    const activeSlides = (Array.isArray(sch.slides) ? sch.slides : []).filter(
+      (s) => getSlideScheduleStatus(s, now) === 'active'
+    );
+    if (activeSlides.length > 0) {
+      return { schedule: sch, activeSlides };
+    }
+  }
+  return null;
 }
 
 export function getSlideTotalDuration(slide: TvSlideItem): number {
@@ -109,6 +141,14 @@ export function isWithinTvActiveHours(
   return false;
 }
 
+export interface TvActiveSpecialScheduleMeta {
+  id: string;
+  name: string;
+  startAt: string;
+  endAt: string;
+  displayMode: Exclude<TvDisplayMode, 'bells_only'>;
+}
+
 export function buildTvPlaylist(
   slideshow: TvSlideshowConfig | undefined | null,
   periodType: 'lesson' | 'break' | 'before_school' | 'after_school' | undefined,
@@ -120,20 +160,28 @@ export function buildTvPlaylist(
   pinnedActive: boolean;
   isOffHours: boolean;
   offHoursShowClockBar?: boolean;
+  activeSpecialSchedule?: TvActiveSpecialScheduleMeta | null;
 } {
-  if (!slideshow || !slideshow.enabled || slideshow.displayMode === 'bells_only') {
+  if (!slideshow || !slideshow.enabled) {
     return {
       items: [],
       activeSlides: [],
       totalLoopSeconds: 0,
       pinnedActive: false,
       isOffHours: false,
+      activeSpecialSchedule: null,
     };
   }
 
-  // Pinned slide ("Pokaż teraz na TV") takes priority immediately
+  // Pinned slide ("Pokaż teraz na TV") takes immediate manual override
   if (slideshow.pinnedSlideId) {
-    const pinned = slideshow.slides.find((s) => s.id === slideshow.pinnedSlideId);
+    const allSearchSlides: TvSlideItem[] = [
+      ...(Array.isArray(slideshow.slides) ? slideshow.slides : []),
+      ...(Array.isArray(slideshow.specialSchedules)
+        ? slideshow.specialSchedules.flatMap((sch) => (Array.isArray(sch.slides) ? sch.slides : []))
+        : []),
+    ];
+    const pinned = allSearchSlides.find((s) => s.id === slideshow.pinnedSlideId);
     if (pinned) {
       const items = expandSlideToVirtualItems(pinned);
       const totalLoopSeconds = items.reduce((acc, i) => acc + i.durationSeconds, 0);
@@ -143,8 +191,63 @@ export function buildTvPlaylist(
         totalLoopSeconds,
         pinnedActive: true,
         isOffHours: false,
+        activeSpecialSchedule: null,
       };
     }
+  }
+
+  // Priority Special Schedule (e.g., Dzień wywiadówek) overrides regular loop, showDuring & off-hours window
+  const specialMatch = findActiveSpecialSchedule(slideshow, now);
+  if (specialMatch) {
+    const { schedule, activeSlides } = specialMatch;
+    const effectiveMode: Exclude<TvDisplayMode, 'bells_only'> =
+      schedule.displayMode === 'slides_only' ||
+      schedule.displayMode === 'interleaved' ||
+      schedule.displayMode === 'slides_with_bar'
+        ? schedule.displayMode
+        : 'slides_with_bar';
+
+    const expandedSlides: VirtualTvItem[] = [];
+    for (const slide of activeSlides) {
+      expandedSlides.push(...expandSlideToVirtualItems(slide));
+    }
+
+    const items: VirtualTvItem[] = [];
+    if (effectiveMode === 'interleaved') {
+      items.push({
+        kind: 'bells',
+        key: `special_${schedule.id}_bells`,
+        durationSeconds: Math.max(3, Math.round(slideshow.bellsDurationSeconds || 15)),
+      });
+    }
+    items.push(...expandedSlides);
+
+    const totalLoopSeconds = items.reduce((acc, item) => acc + item.durationSeconds, 0);
+    return {
+      items,
+      activeSlides,
+      totalLoopSeconds,
+      pinnedActive: false,
+      isOffHours: false,
+      activeSpecialSchedule: {
+        id: schedule.id,
+        name: schedule.name,
+        startAt: schedule.startAt,
+        endAt: schedule.endAt,
+        displayMode: effectiveMode,
+      },
+    };
+  }
+
+  if (slideshow.displayMode === 'bells_only') {
+    return {
+      items: [],
+      activeSlides: [],
+      totalLoopSeconds: 0,
+      pinnedActive: false,
+      isOffHours: false,
+      activeSpecialSchedule: null,
+    };
   }
 
   // Check active daily hours window (e.g. 07:00 - 18:00) -> otherwise display off-hours screen
@@ -171,6 +274,7 @@ export function buildTvPlaylist(
         pinnedActive: false,
         isOffHours: true,
         offHoursShowClockBar: fb.showClockBar !== false,
+        activeSpecialSchedule: null,
       };
     }
 
@@ -191,6 +295,7 @@ export function buildTvPlaylist(
         pinnedActive: false,
         isOffHours: true,
         offHoursShowClockBar: fb.showClockBar !== false,
+        activeSpecialSchedule: null,
       };
     }
 
@@ -201,6 +306,7 @@ export function buildTvPlaylist(
       pinnedActive: false,
       isOffHours: true,
       offHoursShowClockBar: false,
+      activeSpecialSchedule: null,
     };
   }
 
@@ -212,6 +318,7 @@ export function buildTvPlaylist(
       totalLoopSeconds: 0,
       pinnedActive: false,
       isOffHours: false,
+      activeSpecialSchedule: null,
     };
   }
   if (slideshow.showDuring === 'outside_lessons' && periodType === 'lesson') {
@@ -221,6 +328,7 @@ export function buildTvPlaylist(
       totalLoopSeconds: 0,
       pinnedActive: false,
       isOffHours: false,
+      activeSpecialSchedule: null,
     };
   }
 
@@ -234,6 +342,7 @@ export function buildTvPlaylist(
       totalLoopSeconds: 0,
       pinnedActive: false,
       isOffHours: false,
+      activeSpecialSchedule: null,
     };
   }
 
@@ -253,7 +362,14 @@ export function buildTvPlaylist(
   items.push(...expandedSlides);
 
   const totalLoopSeconds = items.reduce((acc, item) => acc + item.durationSeconds, 0);
-  return { items, activeSlides, totalLoopSeconds, pinnedActive: false, isOffHours: false };
+  return {
+    items,
+    activeSlides,
+    totalLoopSeconds,
+    pinnedActive: false,
+    isOffHours: false,
+    activeSpecialSchedule: null,
+  };
 }
 
 export function isSafeHttpUrl(rawUrl: string | undefined | null): boolean {

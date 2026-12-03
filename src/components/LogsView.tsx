@@ -1,5 +1,16 @@
-import React, { useState } from 'react';
-import { History, Download, Trash2, Search, CheckCircle2, AlertTriangle, Filter } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import {
+  History,
+  Download,
+  Trash2,
+  Search,
+  CheckCircle2,
+  AlertTriangle,
+  Filter,
+  CalendarClock,
+  User,
+  RotateCcw,
+} from 'lucide-react';
 import { BellHistoryEntry, BellType } from '../types/bell';
 
 interface LogsViewProps {
@@ -7,41 +18,228 @@ interface LogsViewProps {
   onClearHistory: () => Promise<void>;
 }
 
+const AUDIT_EVENT_TYPES = new Set<BellType>([
+  'file_add',
+  'file_delete',
+  'user_login',
+  'user_logout',
+  'user_action',
+  'settings_change',
+  'bell_draw',
+]);
+
+function formatLocalDateTimeInput(d: Date): string {
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}T${hh}:${mi}`;
+}
+
+function formatEntryDate(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const yyyy = d.getFullYear();
+  return `${dd}.${mm}.${yyyy}`;
+}
+
+function getBellTypeMeta(type: BellType): { label: string; badgeClass: string } {
+  switch (type) {
+    case 'lesson_start':
+      return {
+        label: 'Dzwonek na lekcję',
+        badgeClass: 'bg-amber-950/50 border-amber-700/60 text-amber-300',
+      };
+    case 'lesson_end':
+      return {
+        label: 'Dzwonek na przerwę',
+        badgeClass: 'bg-emerald-950/50 border-emerald-700/60 text-emerald-300',
+      };
+    case 'warning':
+      return {
+        label: 'Przywoławczy (1 min)',
+        badgeClass: 'bg-sky-950/50 border-sky-700/60 text-sky-300',
+      };
+    case 'emergency':
+      return {
+        label: 'Sygnał alarmowy',
+        badgeClass: 'bg-rose-950/60 border-rose-700/70 text-rose-300',
+      };
+    case 'radio_start':
+      return {
+        label: 'Radio - Start',
+        badgeClass: 'bg-teal-950/50 border-teal-700/60 text-teal-300',
+      };
+    case 'radio_stop':
+      return {
+        label: 'Radio - Stop',
+        badgeClass: 'bg-slate-900 border-slate-700 text-slate-300',
+      };
+    case 'amplifier_on':
+      return {
+        label: 'Wzmacniacz Wł. (1)',
+        badgeClass: 'bg-emerald-950/50 border-emerald-700/60 text-emerald-300',
+      };
+    case 'amplifier_off':
+      return {
+        label: 'Wzmacniacz Wył. (0)',
+        badgeClass: 'bg-slate-900 border-slate-700 text-slate-300',
+      };
+    case 'bell_draw':
+      return {
+        label: 'Losowanie / Zmiana dzwonka',
+        badgeClass: 'bg-purple-950/50 border-purple-700/60 text-purple-300',
+      };
+    case 'file_add':
+      return {
+        label: 'Dodanie pliku',
+        badgeClass: 'bg-emerald-950/50 border-emerald-700/60 text-emerald-300',
+      };
+    case 'file_delete':
+      return {
+        label: 'Usunięcie pliku',
+        badgeClass: 'bg-rose-950/50 border-rose-700/60 text-rose-300',
+      };
+    case 'user_login':
+      return {
+        label: 'Logowanie',
+        badgeClass: 'bg-sky-950/50 border-sky-700/60 text-sky-300',
+      };
+    case 'user_logout':
+      return {
+        label: 'Wylogowanie',
+        badgeClass: 'bg-slate-900 border-slate-600 text-slate-300',
+      };
+    case 'user_action':
+      return {
+        label: 'Działanie użytkownika',
+        badgeClass: 'bg-indigo-950/50 border-indigo-700/60 text-indigo-300',
+      };
+    case 'settings_change':
+      return {
+        label: 'Zmiana ustawień',
+        badgeClass: 'bg-amber-950/50 border-amber-700/60 text-amber-300',
+      };
+    default:
+      return {
+        label: 'Wyzwolenie ręczne',
+        badgeClass: 'bg-slate-900 border-slate-700 text-slate-300',
+      };
+  }
+}
+
 export const LogsView: React.FC<LogsViewProps> = ({ history, onClearHistory }) => {
   const [filterType, setFilterType] = useState<string>('all');
+  const [filterUser, setFilterUser] = useState<string>('all');
+  const [dateFrom, setDateFrom] = useState<string>('');
+  const [dateTo, setDateTo] = useState<string>('');
   const [searchQuery, setSearchQuery] = useState('');
 
-  const filteredHistory = history.filter((entry) => {
-    if (filterType !== 'all' && entry.bellType !== filterType) return false;
-    if (searchQuery) {
-      const q = searchQuery.toLowerCase();
-      return (
-        entry.title.toLowerCase().includes(q) ||
-        entry.soundName.toLowerCase().includes(q) ||
-        entry.timeStr.includes(q)
-      );
+  const availableUsers = useMemo(() => {
+    const set = new Set<string>();
+    for (const entry of history) {
+      set.add(entry.username?.trim() || 'System');
     }
-    return true;
-  });
+    return Array.from(set).sort((a, b) => {
+      if (a === 'System') return -1;
+      if (b === 'System') return 1;
+      return a.localeCompare(b, 'pl');
+    });
+  }, [history]);
+
+  const filteredHistory = useMemo(() => {
+    const fromMs = dateFrom ? new Date(dateFrom).getTime() : null;
+    const toMs = dateTo
+      ? new Date(dateTo).getTime() + (dateTo.length === 16 ? 59_999 : 999)
+      : null;
+
+    return history.filter((entry) => {
+      if (filterType !== 'all' && entry.bellType !== filterType) return false;
+
+      const actor = entry.username?.trim() || 'System';
+      if (filterUser !== 'all' && actor !== filterUser) return false;
+
+      if (fromMs !== null && Number.isFinite(fromMs)) {
+        const entryMs = new Date(entry.timestamp).getTime();
+        if (!Number.isFinite(entryMs) || entryMs < fromMs) return false;
+      }
+
+      if (toMs !== null && Number.isFinite(toMs)) {
+        const entryMs = new Date(entry.timestamp).getTime();
+        if (!Number.isFinite(entryMs) || entryMs > toMs) return false;
+      }
+
+      if (searchQuery.trim()) {
+        const q = searchQuery.toLowerCase().trim();
+        const dateStr = formatEntryDate(entry.timestamp).toLowerCase();
+        return (
+          entry.title.toLowerCase().includes(q) ||
+          entry.soundName.toLowerCase().includes(q) ||
+          (entry.details || '').toLowerCase().includes(q) ||
+          actor.toLowerCase().includes(q) ||
+          entry.timeStr.includes(q) ||
+          dateStr.includes(q)
+        );
+      }
+
+      return true;
+    });
+  }, [history, filterType, filterUser, dateFrom, dateTo, searchQuery]);
+
+  const applyQuickRange = (preset: '1h' | 'today' | '24h' | '7d' | 'clear') => {
+    if (preset === 'clear') {
+      setDateFrom('');
+      setDateTo('');
+      return;
+    }
+    const now = new Date();
+    let start = new Date(now);
+    if (preset === '1h') {
+      start = new Date(now.getTime() - 60 * 60 * 1000);
+    } else if (preset === 'today') {
+      start.setHours(0, 0, 0, 0);
+    } else if (preset === '24h') {
+      start = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+    } else if (preset === '7d') {
+      start = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+    }
+    setDateFrom(formatLocalDateTimeInput(start));
+    setDateTo(formatLocalDateTimeInput(now));
+  };
+
+  const resetAllFilters = () => {
+    setFilterType('all');
+    setFilterUser('all');
+    setDateFrom('');
+    setDateTo('');
+    setSearchQuery('');
+  };
+
+  const hasActiveFilters =
+    filterType !== 'all' || filterUser !== 'all' || Boolean(dateFrom) || Boolean(dateTo) || Boolean(searchQuery.trim());
 
   const handleExportCSV = () => {
-    const headers = ['Czas', 'Data', 'Typ', 'Nazwa', 'Melodia', 'Status', 'Szczegóły'];
+    const headers = ['Data', 'Godzina', 'Użytkownik', 'Typ', 'Zdarzenie', 'Obiekt / Melodia', 'Status', 'Szczegóły'];
     const rows = filteredHistory.map((e) => [
+      formatEntryDate(e.timestamp),
       e.timeStr,
-      e.timestamp,
-      e.bellType,
+      `"${(e.username || 'System').replace(/"/g, '""')}"`,
+      `"${getBellTypeMeta(e.bellType).label.replace(/"/g, '""')}"`,
       `"${e.title.replace(/"/g, '""')}"`,
       `"${e.soundName.replace(/"/g, '""')}"`,
       e.status,
       `"${(e.details || '').replace(/"/g, '""')}"`,
     ]);
 
-    const csvContent = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
+    const csvContent = '\uFEFF' + [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `dziennik_dzwonkow_${new Date().toISOString().split('T')[0]}.csv`;
+    a.download = `dziennik_zdarzen_${new Date().toISOString().split('T')[0]}.csv`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -55,17 +253,21 @@ export const LogsView: React.FC<LogsViewProps> = ({ history, onClearHistory }) =
         <div>
           <h2 className="text-lg font-bold text-white flex items-center gap-2">
             <History className="w-5 h-5 text-amber-400" />
-            Dziennik Zdarzeń i Wyzwoleń Dzwonków
+            Dziennik Zdarzeń, Dzwonków i Audytu
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            Szczegółowa historia odtworzonych sygnałów dźwiękowych, statusów karty audio oraz wyzwoleń ręcznych
+            Historia dzwonków, radia, operacji na plikach, logowań użytkowników, losowań oraz zmian konfiguracji
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <span className="px-2.5 py-1.5 rounded-lg bg-slate-900/90 border border-slate-700 text-[11px] font-mono text-slate-300">
+            Wpisy: {filteredHistory.length} / {history.length}
+          </span>
+
           <button
             onClick={handleExportCSV}
-            disabled={history.length === 0}
+            disabled={filteredHistory.length === 0}
             className="px-3.5 py-2 text-xs font-medium text-slate-300 bg-slate-700/80 hover:bg-slate-700 border border-slate-600/70 rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 disabled:opacity-40"
           >
             <Download className="w-3.5 h-3.5" />
@@ -83,10 +285,11 @@ export const LogsView: React.FC<LogsViewProps> = ({ history, onClearHistory }) =
         </div>
       </div>
 
-      {/* Filter & Search Bar */}
-      <div className="bg-slate-800/80 border border-slate-700/80 rounded-xl p-4 shadow-sm flex flex-wrap items-center justify-between gap-3 text-xs">
-        <div className="flex items-center gap-2 w-full sm:w-auto">
-          <Filter className="w-3.5 h-3.5 text-slate-400" />
+      {/* Filter & Date/Time Range Bar */}
+      <div className="bg-slate-800/80 border border-slate-700/80 rounded-xl p-4 shadow-sm space-y-3 text-xs">
+        {/* Category Chips */}
+        <div className="flex items-start gap-2">
+          <Filter className="w-3.5 h-3.5 text-slate-400 mt-1.5 shrink-0" />
           <div className="flex flex-wrap gap-1">
             {[
               { id: 'all', label: 'Wszystkie' },
@@ -94,11 +297,17 @@ export const LogsView: React.FC<LogsViewProps> = ({ history, onClearHistory }) =
               { id: 'lesson_end', label: 'Na Przerwę' },
               { id: 'warning', label: 'Przywoławcze' },
               { id: 'manual', label: 'Ręczne' },
+              { id: 'bell_draw', label: 'Losowanie / Zmiana' },
+              { id: 'file_add', label: 'Pliki (+)' },
+              { id: 'file_delete', label: 'Pliki (-)' },
+              { id: 'user_login', label: 'Logowania' },
+              { id: 'user_logout', label: 'Wylogowania' },
+              { id: 'user_action', label: 'Działania kont' },
+              { id: 'settings_change', label: 'Ustawienia' },
               { id: 'radio_start', label: 'Radio Start' },
               { id: 'radio_stop', label: 'Radio Stop' },
               { id: 'amplifier_on', label: 'Wzmacniacz Wł.' },
               { id: 'amplifier_off', label: 'Wzmacniacz Wył.' },
-              { id: 'bell_draw', label: 'Losowanie' },
             ].map((f) => (
               <button
                 key={f.id}
@@ -115,15 +324,103 @@ export const LogsView: React.FC<LogsViewProps> = ({ history, onClearHistory }) =
           </div>
         </div>
 
-        <div className="relative w-full sm:w-64">
-          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2.5" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Szukaj po nazwie, melodii..."
-            className="w-full pl-8 pr-3 py-1.5 bg-slate-900 border border-slate-700 rounded text-slate-200 text-xs focus:outline-none focus:border-amber-400"
-          />
+        {/* Date/Time Range, User Filter & Search */}
+        <div className="pt-2.5 border-t border-slate-700/60 flex flex-wrap items-end justify-between gap-3">
+          <div className="flex flex-wrap items-end gap-3">
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1 flex items-center gap-1">
+                <CalendarClock className="w-3 h-3 text-amber-400" />
+                <span>Od daty i godziny</span>
+              </label>
+              <input
+                type="datetime-local"
+                value={dateFrom}
+                onChange={(e) => setDateFrom(e.target.value)}
+                className="px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded text-slate-200 text-xs focus:outline-none focus:border-amber-400"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">Do daty i godziny</label>
+              <input
+                type="datetime-local"
+                value={dateTo}
+                onChange={(e) => setDateTo(e.target.value)}
+                className="px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded text-slate-200 text-xs focus:outline-none focus:border-amber-400"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1 pb-0.5">
+              {[
+                { id: '1h' as const, label: '1 godz.' },
+                { id: 'today' as const, label: 'Dzisiaj' },
+                { id: '24h' as const, label: '24 godz.' },
+                { id: '7d' as const, label: '7 dni' },
+              ].map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => applyQuickRange(p.id)}
+                  className="px-2 py-1.5 rounded bg-slate-900 hover:bg-slate-700 border border-slate-700 text-slate-300 text-[11px] transition-colors cursor-pointer"
+                >
+                  {p.label}
+                </button>
+              ))}
+              {(dateFrom || dateTo) && (
+                <button
+                  type="button"
+                  onClick={() => applyQuickRange('clear')}
+                  className="px-2 py-1.5 rounded bg-slate-900 hover:bg-slate-700 border border-slate-700 text-amber-300 text-[11px] transition-colors cursor-pointer"
+                >
+                  Usuń zakres
+                </button>
+              )}
+            </div>
+
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1 flex items-center gap-1">
+                <User className="w-3 h-3 text-sky-400" />
+                <span>Użytkownik</span>
+              </label>
+              <select
+                value={filterUser}
+                onChange={(e) => setFilterUser(e.target.value)}
+                className="px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded text-slate-200 text-xs focus:outline-none focus:border-amber-400"
+              >
+                <option value="all">Wszyscy ({availableUsers.length})</option>
+                {availableUsers.map((u) => (
+                  <option key={u} value={u}>
+                    {u}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 w-full lg:w-auto">
+            <div className="relative flex-1 lg:w-64">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2.5" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Szukaj zdarzenia, pliku, użytkownika..."
+                className="w-full pl-8 pr-3 py-1.5 bg-slate-900 border border-slate-700 rounded text-slate-200 text-xs focus:outline-none focus:border-amber-400"
+              />
+            </div>
+
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={resetAllFilters}
+                title="Resetuj wszystkie filtry"
+                className="px-2.5 py-1.5 rounded bg-slate-700/80 hover:bg-slate-700 border border-slate-600 text-slate-200 text-xs flex items-center gap-1 cursor-pointer shrink-0"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Resetuj</span>
+              </button>
+            )}
+          </div>
         </div>
       </div>
 
@@ -131,75 +428,82 @@ export const LogsView: React.FC<LogsViewProps> = ({ history, onClearHistory }) =
       <div className="bg-slate-800/80 border border-slate-700/80 rounded-xl p-5 shadow-sm space-y-4">
         {filteredHistory.length === 0 ? (
           <div className="p-8 text-center text-xs text-slate-400">
-            Brak zdarzeń spełniających wybrane kryteria wyszukiwania.
+            Brak zdarzeń spełniających wybrane kryteria wyszukiwania lub zakres dat i godzin.
           </div>
         ) : (
           <div className="overflow-x-auto -mx-1 px-1">
-            <table className="w-full min-w-[740px] text-left text-xs">
+            <table className="w-full min-w-[900px] text-left text-xs">
               <thead>
                 <tr className="border-b border-slate-700 text-slate-400 uppercase tracking-wider text-[11px]">
-                  <th className="py-2.5 px-3">Godzina</th>
+                  <th className="py-2.5 px-3">Data i Godzina</th>
+                  <th className="py-2.5 px-3">Użytkownik</th>
                   <th className="py-2.5 px-3">Zdarzenie / Tytuł</th>
-                  <th className="py-2.5 px-3">Typ Dzwonka</th>
-                  <th className="py-2.5 px-3">Użyta Melodia</th>
-                  <th className="py-2.5 px-3">Status Silnika Audio</th>
+                  <th className="py-2.5 px-3">Kategoria</th>
+                  <th className="py-2.5 px-3">Obiekt / Melodia</th>
+                  <th className="py-2.5 px-3">Status</th>
                   <th className="py-2.5 px-3">Szczegóły</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-700/50">
-                {filteredHistory.map((item) => (
-                  <tr key={item.id} className="hover:bg-slate-750 transition-colors">
-                    <td className="py-3 px-3 font-mono font-bold tabular-nums text-amber-300">
-                      {item.timeStr}
-                    </td>
-                    <td className="py-3 px-3 font-semibold text-white">{item.title}</td>
-                    <td className="py-3 px-3">
-                      <span className="text-[11px] px-2 py-0.5 rounded border bg-slate-900 border-slate-700 text-slate-300">
-                        {item.bellType === 'lesson_start'
-                          ? 'Dzwonek na lekcję'
-                          : item.bellType === 'lesson_end'
-                          ? 'Dzwonek na przerwę'
-                          : item.bellType === 'warning'
-                          ? 'Przywoławczy (1 min)'
-                          : item.bellType === 'emergency'
-                          ? 'Sygnał alarmowy'
-                          : item.bellType === 'radio_start'
-                          ? 'Radio - Start'
-                          : item.bellType === 'radio_stop'
-                          ? 'Radio - Stop'
-                          : item.bellType === 'amplifier_on'
-                          ? 'Wzmacniacz Wł. (1)'
-                          : item.bellType === 'amplifier_off'
-                          ? 'Wzmacniacz Wył. (0)'
-                          : item.bellType === 'bell_draw'
-                          ? 'Losowanie dzwonków'
-                          : 'Wyzwolenie ręczne'}
-                      </span>
-                    </td>
-                    <td className="py-3 px-3 text-slate-300">{item.soundName}</td>
-                    <td className="py-3 px-3">
-                      {item.status === 'played_linux' ? (
-                        <span className="text-emerald-400 font-medium flex items-center gap-1.5">
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          Linux ALSA/Pulse OK
+                {filteredHistory.map((item) => {
+                  const typeMeta = getBellTypeMeta(item.bellType);
+                  const actor = item.username?.trim() || 'System';
+                  const isAuditEvent = AUDIT_EVENT_TYPES.has(item.bellType);
+
+                  return (
+                    <tr key={item.id} className="hover:bg-slate-750 transition-colors">
+                      <td className="py-3 px-3 font-mono tabular-nums whitespace-nowrap">
+                        <div className="font-bold text-amber-300">{item.timeStr}</div>
+                        <div className="text-[11px] text-slate-500">{formatEntryDate(item.timestamp)}</div>
+                      </td>
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <span
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium border ${
+                            actor === 'System'
+                              ? 'bg-slate-900 border-slate-700 text-slate-400'
+                              : 'bg-sky-950/50 border-sky-700/60 text-sky-300'
+                          }`}
+                        >
+                          <User className="w-3 h-3" />
+                          <span>{actor}</span>
                         </span>
-                      ) : item.status === 'simulated' ? (
-                        <span className="text-sky-400 font-medium flex items-center gap-1.5">
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          Serwer Web OK
+                      </td>
+                      <td className="py-3 px-3 font-semibold text-white">{item.title}</td>
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <span className={`text-[11px] px-2 py-0.5 rounded border ${typeMeta.badgeClass}`}>
+                          {typeMeta.label}
                         </span>
-                      ) : (
-                        <span className="text-rose-400 font-medium flex items-center gap-1.5">
-                          <AlertTriangle className="w-3.5 h-3.5" />
-                          Błąd odtwarzania
-                        </span>
-                      )}
-                    </td>
-                    <td className="py-3 px-3 font-mono text-[11px] text-slate-400 max-w-xs break-words">
-                      {item.details || '—'}
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                      <td className="py-3 px-3 text-slate-300">{item.soundName}</td>
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        {item.status === 'error' ? (
+                          <span className="text-rose-400 font-medium flex items-center gap-1.5">
+                            <AlertTriangle className="w-3.5 h-3.5" />
+                            <span>{isAuditEvent ? 'Błąd / Odmowa' : 'Błąd odtwarzania'}</span>
+                          </span>
+                        ) : isAuditEvent ? (
+                          <span className="text-emerald-400 font-medium flex items-center gap-1.5">
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Zarejestrowano</span>
+                          </span>
+                        ) : item.status === 'played_linux' ? (
+                          <span className="text-emerald-400 font-medium flex items-center gap-1.5">
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Linux ALSA/Pulse OK</span>
+                          </span>
+                        ) : (
+                          <span className="text-sky-400 font-medium flex items-center gap-1.5">
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Serwer Web OK</span>
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3 px-3 font-mono text-[11px] text-slate-400 max-w-xs break-words">
+                        {item.details || '—'}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

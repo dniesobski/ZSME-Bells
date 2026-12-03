@@ -35,7 +35,9 @@ import {
   RemoteBellScanResult,
   SoundTrack,
   SystemMetricsPoint,
+  SystemMetricsResponse,
   SystemStatus,
+  TelemetryRange,
   TerminalStatusInfo,
   TvAnnouncementTheme,
   TvDateFormat,
@@ -53,6 +55,7 @@ import {
   TvSlideItem,
   TvSlideType,
   TvSlideshowConfig,
+  TvSpecialSchedule,
   UserAccountPublic,
 } from './src/types/bell';
 import { ALL_PERMISSION_KEYS } from './src/utils/permissions';
@@ -72,6 +75,7 @@ const HISTORY_FILE = path.resolve(DATA_DIR, 'history.json');
 const CUSTOM_SOUNDS_FILE = path.resolve(DATA_DIR, 'custom_sounds.json');
 const AUTH_FILE = path.resolve(DATA_DIR, 'auth.json');
 const GIT_CONFIG_FILE = path.resolve(DATA_DIR, 'git_repo.json');
+const TELEMETRY_FILE = path.resolve(DATA_DIR, 'telemetry.json');
 
 // Ensure data directories exist
 if (!fs.existsSync(DATA_DIR)) {
@@ -137,6 +141,9 @@ if (fs.existsSync(CONFIG_FILE)) {
       ...DEFAULT_TV_SLIDESHOW_CONFIG,
       ...(parsed.tvSlideshow && typeof parsed.tvSlideshow === 'object' ? parsed.tvSlideshow : {}),
       slides: Array.isArray(parsed.tvSlideshow?.slides) ? parsed.tvSlideshow.slides : [],
+      specialSchedules: Array.isArray(parsed.tvSlideshow?.specialSchedules)
+        ? parsed.tvSlideshow.specialSchedules
+        : [],
     };
     config.remoteBellsUrl =
       typeof parsed.remoteBellsUrl === 'string' && parsed.remoteBellsUrl.trim()
@@ -195,16 +202,46 @@ if (fs.existsSync(HISTORY_FILE)) {
   }
 }
 
+const MAX_HISTORY_ENTRIES = 2000;
+
+function formatLocalTimeHMS(date: Date): string {
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}:${String(date.getSeconds()).padStart(2, '0')}`;
+}
+
 function saveHistory() {
   try {
-    // Keep last 150 entries
-    if (history.length > 150) {
-      history = history.slice(0, 150);
+    if (history.length > MAX_HISTORY_ENTRIES) {
+      history = history.slice(0, MAX_HISTORY_ENTRIES);
     }
     fs.writeFileSync(HISTORY_FILE, JSON.stringify(history, null, 2));
   } catch (err) {
     console.error('Błąd zapisu historii:', err);
   }
+}
+
+function appendHistoryEvent(params: {
+  idPrefix?: string;
+  timestamp?: Date;
+  bellType: BellType;
+  title: string;
+  soundName: string;
+  status?: 'played_linux' | 'simulated' | 'error';
+  details?: string;
+  username?: string;
+}): void {
+  const now = params.timestamp || new Date();
+  history.unshift({
+    id: `${params.idPrefix || 'evt'}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    timestamp: now.toISOString(),
+    timeStr: formatLocalTimeHMS(now),
+    bellType: params.bellType,
+    title: params.title,
+    soundName: params.soundName,
+    status: params.status || 'simulated',
+    details: params.details,
+    username: params.username || 'System',
+  });
+  saveHistory();
 }
 
 // ==================== AUTHENTICATION, GROUPS & RBAC ====================
@@ -564,6 +601,15 @@ function requireAnyPermission(allowed: PermissionKey[]) {
   };
 }
 
+function getRequestActor(req: Request, fallback: string = 'System'): string {
+  const authReq = req as AuthenticatedRequest;
+  if (authReq.auth?.user?.username) {
+    return authReq.auth.user.username;
+  }
+  const ctx = verifySessionToken(extractRequestToken(req));
+  return ctx?.user?.username || fallback;
+}
+
 function countActiveUsersWithPermission(perm: PermissionKey): number {
   return authStore.users.filter((u) => {
     if (!u.active) return false;
@@ -682,23 +728,26 @@ function detectRadioPlayer(): string {
 
 const detectedRadioTool = detectRadioPlayer();
 
-function logRadioEvent(type: 'radio_start' | 'radio_stop', title: string, stationName: string, status: 'played_linux' | 'simulated' | 'error', details: string) {
-  const now = new Date();
-  const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
-  history.unshift({
-    id: `radio_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-    timestamp: now.toISOString(),
-    timeStr,
+function logRadioEvent(
+  type: 'radio_start' | 'radio_stop',
+  title: string,
+  stationName: string,
+  status: 'played_linux' | 'simulated' | 'error',
+  details: string,
+  username: string = 'System'
+) {
+  appendHistoryEvent({
+    idPrefix: 'radio',
     bellType: type,
     title,
     soundName: stationName,
     status,
     details,
+    username,
   });
-  saveHistory();
 }
 
-function stopRadioStream(reason?: string, logStop: boolean = true): void {
+function stopRadioStream(reason?: string, logStop: boolean = true, actorName: string = 'System'): void {
   const wasPlaying = radioStatus.isPlaying;
   const prevStationName = radioStatus.stationName || 'Radio internetowe';
   const prevMode = radioStatus.mode;
@@ -735,7 +784,8 @@ function stopRadioStream(reason?: string, logStop: boolean = true): void {
       prevMode === 'auto_break' ? 'Zakończenie radia na przerwie' : 'Zatrzymanie radia',
       prevStationName,
       prevTool === 'simulation_mode' ? 'simulated' : 'played_linux',
-      reason || 'Zatrzymano odtwarzanie strumienia'
+      reason || 'Zatrzymano odtwarzanie strumienia',
+      actorName
     );
   }
 }
@@ -743,11 +793,12 @@ function stopRadioStream(reason?: string, logStop: boolean = true): void {
 function startRadioStream(
   station: RadioStation,
   mode: 'auto_break' | 'manual',
-  volumePercent?: number
+  volumePercent?: number,
+  actorName: string = 'System'
 ): { success: boolean; tool: string; error?: string } {
   // Stop any existing stream quietly before starting new one
   if (radioStatus.isPlaying) {
-    stopRadioStream('Zmiana stacji', false);
+    stopRadioStream('Zmiana stacji', false, actorName);
   }
 
   const vol = Math.max(5, Math.min(100, volumePercent ?? config.radioVolume ?? 45));
@@ -772,7 +823,8 @@ function startRadioStream(
       mode === 'auto_break' ? 'Radio na przerwie (auto)' : 'Radio uruchomione ręcznie',
       station.name,
       'simulated',
-      `Głośność: ${vol}%, Tryb: symulacja Web/Linux`
+      `Głośność: ${vol}%, Tryb: symulacja Web/Linux`,
+      actorName
     );
     return { success: true, tool: 'simulation_mode' };
   }
@@ -840,7 +892,8 @@ function startRadioStream(
       mode === 'auto_break' ? 'Radio na przerwie (auto)' : 'Radio uruchomione ręcznie',
       station.name,
       'played_linux',
-      `Głośność: ${vol}%, Silnik: ${tool}`
+      `Głośność: ${vol}%, Silnik: ${tool}`,
+      actorName
     );
 
     return { success: true, tool };
@@ -1572,17 +1625,16 @@ function evaluateBellRandomizer(now: Date, forceCheck: boolean = false): void {
     const summary = Object.entries(filled)
       .map(([d, sid]) => `${RANDOMIZER_DAY_NAMES[Number(d)] || d}: ${findSoundNameById(sid)}`)
       .join(', ');
-    history.unshift({
-      id: `draw_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      timestamp: now.toISOString(),
-      timeStr: `${nowHHMM}:${String(now.getSeconds()).padStart(2, '0')}`,
+    appendHistoryEvent({
+      idPrefix: 'draw',
+      timestamp: now,
       bellType: 'bell_draw',
       title: `Wylosowano dzwonki na bieżący tydzień (${currentWeekKey})`,
       soundName: `${Object.keys(filled).length} dni`,
       status: 'simulated',
       details: summary,
+      username: 'System',
     });
-    saveHistory();
   }
 
   // 2. Scheduled weekly draw (e.g. Sunday evening draws for upcoming week without repeating last N weeks)
@@ -1609,10 +1661,9 @@ function evaluateBellRandomizer(now: Date, forceCheck: boolean = false): void {
       const summary = Object.entries(freshDraw)
         .map(([d, sid]) => `${RANDOMIZER_DAY_NAMES[Number(d)] || d}: ${findSoundNameById(sid)}`)
         .join(', ');
-      history.unshift({
-        id: `draw_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        timestamp: now.toISOString(),
-        timeStr: `${nowHHMM}:${String(now.getSeconds()).padStart(2, '0')}`,
+      appendHistoryEvent({
+        idPrefix: 'draw',
+        timestamp: now,
         bellType: 'bell_draw',
         title:
           drawDay === 0
@@ -1621,8 +1672,8 @@ function evaluateBellRandomizer(now: Date, forceCheck: boolean = false): void {
         soundName: `${Object.keys(freshDraw).length} dni`,
         status: 'simulated',
         details: summary,
+        username: 'System',
       });
-      saveHistory();
     }
   }
 
@@ -1969,7 +2020,8 @@ function writeAmplifierSignal(
   mode: 'auto' | 'manual',
   reason: string,
   overrideDevicePath?: string,
-  overrideAppendNewline?: boolean
+  overrideAppendNewline?: boolean,
+  actorName?: string
 ): { success: boolean; status: 'played_linux' | 'simulated' | 'error'; message: string } {
   const targetPathRaw = overrideDevicePath ?? config.amplifierDevicePath ?? '/dev/tty1';
   const validated = validateAmplifierDevicePath(targetPathRaw);
@@ -2053,18 +2105,16 @@ function writeAmplifierSignal(
     };
   }
 
-  const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
-  history.unshift({
-    id: `amp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-    timestamp: now.toISOString(),
-    timeStr,
+  appendHistoryEvent({
+    idPrefix: 'amp',
+    timestamp: now,
     bellType: signal === '1' ? 'amplifier_on' : 'amplifier_off',
     title: signal === '1' ? `Wzmacniacz WŁĄCZONY (sygnał 1)` : `Wzmacniacz WYŁĄCZONY (sygnał 0)`,
     soundName: devicePath,
     status: writeStatus,
     details: `${reason}. ${resultMsg}`,
+    username: actorName || (mode === 'auto' ? 'System' : 'Operator'),
   });
-  saveHistory();
 
   return {
     success: writeStatus !== 'error',
@@ -2171,9 +2221,83 @@ function handleAmplifierScheduleTick(now: Date) {
 }
 
 /* ===================== DEBIAN CPU, RAM & TEMPERATURE TELEMETRY SAMPLER ===================== */
-const MAX_TELEMETRY_POINTS = 60;
-const systemMetricsHistory: SystemMetricsPoint[] = [];
-let latestSystemMetric: SystemMetricsPoint | null = null;
+const MAX_REALTIME_POINTS = 300; // 5 min @ 1s
+const MAX_MINUTE_BUCKETS = 1440; // 24 h @ 1 min
+const MAX_QUARTER_HOUR_BUCKETS = 1344; // 14 dni @ 15 min
+
+interface TelemetryBucketSample {
+  bucketStartMs: number;
+  count: number;
+  cpuSum: number;
+  ramPercentSum: number;
+  ramUsedMbSum: number;
+  ramTotalMbLast: number;
+  loadAvg1mSum: number;
+  cpuCores: number;
+  cpuTempSum: number;
+  cpuTempCount: number;
+  cpuTempSource: string | null;
+}
+
+interface PersistedTelemetryStore {
+  version: number;
+  realtimeHistory: SystemMetricsPoint[];
+  minuteBuckets: TelemetryBucketSample[];
+  quarterHourBuckets: TelemetryBucketSample[];
+}
+
+let systemMetricsHistory: SystemMetricsPoint[] = [];
+let minuteTelemetryBuckets: TelemetryBucketSample[] = [];
+let quarterHourTelemetryBuckets: TelemetryBucketSample[] = [];
+let lastSavedMinuteStartMs = 0;
+
+function loadPersistedTelemetry() {
+  if (!fs.existsSync(TELEMETRY_FILE)) return;
+  try {
+    const raw = fs.readFileSync(TELEMETRY_FILE, 'utf-8');
+    const parsed = JSON.parse(raw) as Partial<PersistedTelemetryStore>;
+    const nowMs = Date.now();
+    if (Array.isArray(parsed.realtimeHistory)) {
+      const minRtMs = nowMs - 5 * 60 * 1000;
+      systemMetricsHistory = parsed.realtimeHistory
+        .filter((p) => p && typeof p.timestamp === 'string' && new Date(p.timestamp).getTime() >= minRtMs)
+        .slice(-MAX_REALTIME_POINTS);
+    }
+    if (Array.isArray(parsed.minuteBuckets)) {
+      const minMinuteMs = nowMs - 24 * 60 * 60 * 1000;
+      minuteTelemetryBuckets = parsed.minuteBuckets
+        .filter((b) => b && typeof b.bucketStartMs === 'number' && b.count > 0 && b.bucketStartMs >= minMinuteMs)
+        .slice(-MAX_MINUTE_BUCKETS);
+    }
+    if (Array.isArray(parsed.quarterHourBuckets)) {
+      const minQtrMs = nowMs - 14 * 24 * 60 * 60 * 1000;
+      quarterHourTelemetryBuckets = parsed.quarterHourBuckets
+        .filter((b) => b && typeof b.bucketStartMs === 'number' && b.count > 0 && b.bucketStartMs >= minQtrMs)
+        .slice(-MAX_QUARTER_HOUR_BUCKETS);
+    }
+  } catch (err) {
+    console.error('Błąd odczytu historii telemetrii:', err);
+  }
+}
+
+function savePersistedTelemetry() {
+  try {
+    const payload: PersistedTelemetryStore = {
+      version: 1,
+      realtimeHistory: systemMetricsHistory.slice(-MAX_REALTIME_POINTS),
+      minuteBuckets: minuteTelemetryBuckets.slice(-MAX_MINUTE_BUCKETS),
+      quarterHourBuckets: quarterHourTelemetryBuckets.slice(-MAX_QUARTER_HOUR_BUCKETS),
+    };
+    fs.writeFileSync(TELEMETRY_FILE, JSON.stringify(payload));
+  } catch (err) {
+    console.error('Błąd zapisu historii telemetrii:', err);
+  }
+}
+
+loadPersistedTelemetry();
+
+let latestSystemMetric: SystemMetricsPoint | null =
+  systemMetricsHistory[systemMetricsHistory.length - 1] || null;
 let prevCpuTotals: { idle: number; total: number } | null = null;
 let latestCpuTemp: { tempC: number | null; source: string | null } = {
   tempC: null,
@@ -2480,6 +2604,224 @@ function readLinuxMemoryMb(): { usedMb: number; totalMb: number; percent: number
   };
 }
 
+function formatTelemetryLabel(tsMs: number, mode: 'hms' | 'hm' | 'dhm'): string {
+  const d = new Date(tsMs);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  if (mode === 'hm') {
+    return `${hh}:${mm}`;
+  }
+  if (mode === 'dhm') {
+    const dd = String(d.getDate()).padStart(2, '0');
+    const mo = String(d.getMonth() + 1).padStart(2, '0');
+    return `${dd}.${mo} ${hh}:${mm}`;
+  }
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
+function accumulateTelemetryBucket(
+  buckets: TelemetryBucketSample[],
+  bucketSizeMs: number,
+  maxBuckets: number,
+  point: SystemMetricsPoint,
+  nowMs: number
+): void {
+  const bucketStartMs = Math.floor(nowMs / bucketSizeMs) * bucketSizeMs;
+  const last = buckets[buckets.length - 1];
+  const hasTemp = typeof point.cpuTempC === 'number' && Number.isFinite(point.cpuTempC);
+
+  if (last && last.bucketStartMs === bucketStartMs) {
+    last.count += 1;
+    last.cpuSum += point.cpuPercent;
+    last.ramPercentSum += point.ramPercent;
+    last.ramUsedMbSum += point.ramUsedMb;
+    last.ramTotalMbLast = point.ramTotalMb;
+    last.loadAvg1mSum += point.loadAvg1m;
+    last.cpuCores = point.cpuCores;
+    if (hasTemp) {
+      last.cpuTempSum += point.cpuTempC as number;
+      last.cpuTempCount += 1;
+      if (point.cpuTempSource) last.cpuTempSource = point.cpuTempSource;
+    }
+    return;
+  }
+
+  buckets.push({
+    bucketStartMs,
+    count: 1,
+    cpuSum: point.cpuPercent,
+    ramPercentSum: point.ramPercent,
+    ramUsedMbSum: point.ramUsedMb,
+    ramTotalMbLast: point.ramTotalMb,
+    loadAvg1mSum: point.loadAvg1m,
+    cpuCores: point.cpuCores,
+    cpuTempSum: hasTemp ? (point.cpuTempC as number) : 0,
+    cpuTempCount: hasTemp ? 1 : 0,
+    cpuTempSource: point.cpuTempSource || null,
+  });
+
+  if (buckets.length > maxBuckets) {
+    buckets.splice(0, buckets.length - maxBuckets);
+  }
+}
+
+function aggregateTelemetryBuckets(
+  buckets: TelemetryBucketSample[],
+  startMs: number,
+  groupSizeMs: number,
+  labelMode: 'hm' | 'dhm'
+): SystemMetricsPoint[] {
+  const grouped = new Map<number, TelemetryBucketSample>();
+  for (const b of buckets) {
+    if (b.bucketStartMs < startMs || b.count <= 0) continue;
+    const gKey = Math.floor(b.bucketStartMs / groupSizeMs) * groupSizeMs;
+    const existing = grouped.get(gKey);
+    if (!existing) {
+      grouped.set(gKey, { ...b, bucketStartMs: gKey });
+    } else {
+      existing.count += b.count;
+      existing.cpuSum += b.cpuSum;
+      existing.ramPercentSum += b.ramPercentSum;
+      existing.ramUsedMbSum += b.ramUsedMbSum;
+      existing.ramTotalMbLast = b.ramTotalMbLast;
+      existing.loadAvg1mSum += b.loadAvg1mSum;
+      existing.cpuCores = b.cpuCores;
+      existing.cpuTempSum += b.cpuTempSum;
+      existing.cpuTempCount += b.cpuTempCount;
+      if (b.cpuTempSource) existing.cpuTempSource = b.cpuTempSource;
+    }
+  }
+
+  return Array.from(grouped.values())
+    .sort((a, b) => a.bucketStartMs - b.bucketStartMs)
+    .map((g) => ({
+      timestamp: new Date(g.bucketStartMs).toISOString(),
+      timeLabel: formatTelemetryLabel(g.bucketStartMs, labelMode),
+      cpuPercent: Number((g.cpuSum / g.count).toFixed(1)),
+      ramPercent: Number((g.ramPercentSum / g.count).toFixed(1)),
+      ramUsedMb: Math.round(g.ramUsedMbSum / g.count),
+      ramTotalMb: g.ramTotalMbLast,
+      loadAvg1m: Number((g.loadAvg1mSum / g.count).toFixed(2)),
+      cpuCores: g.cpuCores,
+      cpuTempC: g.cpuTempCount > 0 ? Number((g.cpuTempSum / g.cpuTempCount).toFixed(1)) : null,
+      cpuTempSource: g.cpuTempSource,
+    }));
+}
+
+function buildTelemetryResponse(rawRange: unknown): SystemMetricsResponse {
+  const validRanges: TelemetryRange[] = ['60s', '5m', '1h', '12h', '24h', '3d', '7d', '14d'];
+  const range: TelemetryRange = validRanges.includes(rawRange as TelemetryRange)
+    ? (rawRange as TelemetryRange)
+    : '60s';
+  const nowMs = Date.now();
+
+  let points: SystemMetricsPoint[] = [];
+  let resolutionLabel = '1 s';
+  let spanLabel = 'ostatnie 60 sekund';
+
+  if (range === '60s') {
+    const startMs = nowMs - 65 * 1000;
+    points = systemMetricsHistory
+      .filter((p) => new Date(p.timestamp).getTime() >= startMs)
+      .slice(-60);
+    if (points.length === 0 && systemMetricsHistory.length > 0) {
+      points = systemMetricsHistory.slice(-60);
+    }
+    resolutionLabel = '1 s';
+    spanLabel = 'ostatnie 60 sekund';
+  } else if (range === '5m') {
+    const startMs = nowMs - 5 * 60 * 1000;
+    const grouped = new Map<number, TelemetryBucketSample>();
+    for (const p of systemMetricsHistory) {
+      const ts = new Date(p.timestamp).getTime();
+      if (!Number.isFinite(ts) || ts < startMs) continue;
+      const bucketKey = Math.floor(ts / 5000) * 5000;
+      const hasTemp = typeof p.cpuTempC === 'number' && Number.isFinite(p.cpuTempC);
+      const ex = grouped.get(bucketKey);
+      if (!ex) {
+        grouped.set(bucketKey, {
+          bucketStartMs: bucketKey,
+          count: 1,
+          cpuSum: p.cpuPercent,
+          ramPercentSum: p.ramPercent,
+          ramUsedMbSum: p.ramUsedMb,
+          ramTotalMbLast: p.ramTotalMb,
+          loadAvg1mSum: p.loadAvg1m,
+          cpuCores: p.cpuCores,
+          cpuTempSum: hasTemp ? (p.cpuTempC as number) : 0,
+          cpuTempCount: hasTemp ? 1 : 0,
+          cpuTempSource: p.cpuTempSource || null,
+        });
+      } else {
+        ex.count += 1;
+        ex.cpuSum += p.cpuPercent;
+        ex.ramPercentSum += p.ramPercent;
+        ex.ramUsedMbSum += p.ramUsedMb;
+        ex.ramTotalMbLast = p.ramTotalMb;
+        ex.loadAvg1mSum += p.loadAvg1m;
+        if (hasTemp) {
+          ex.cpuTempSum += p.cpuTempC as number;
+          ex.cpuTempCount += 1;
+          if (p.cpuTempSource) ex.cpuTempSource = p.cpuTempSource;
+        }
+      }
+    }
+    points = Array.from(grouped.values())
+      .sort((a, b) => a.bucketStartMs - b.bucketStartMs)
+      .map((g) => ({
+        timestamp: new Date(g.bucketStartMs).toISOString(),
+        timeLabel: formatTelemetryLabel(g.bucketStartMs, 'hms'),
+        cpuPercent: Number((g.cpuSum / g.count).toFixed(1)),
+        ramPercent: Number((g.ramPercentSum / g.count).toFixed(1)),
+        ramUsedMb: Math.round(g.ramUsedMbSum / g.count),
+        ramTotalMb: g.ramTotalMbLast,
+        loadAvg1m: Number((g.loadAvg1mSum / g.count).toFixed(2)),
+        cpuCores: g.cpuCores,
+        cpuTempC: g.cpuTempCount > 0 ? Number((g.cpuTempSum / g.cpuTempCount).toFixed(1)) : null,
+        cpuTempSource: g.cpuTempSource,
+      }));
+    resolutionLabel = '5 s (średnia)';
+    spanLabel = 'ostatnie 5 minut';
+  } else if (range === '1h') {
+    points = aggregateTelemetryBuckets(minuteTelemetryBuckets, nowMs - 60 * 60 * 1000, 60 * 1000, 'hm');
+    resolutionLabel = '1 min (średnia)';
+    spanLabel = 'ostatnia 1 godzina';
+  } else if (range === '12h') {
+    points = aggregateTelemetryBuckets(minuteTelemetryBuckets, nowMs - 12 * 60 * 60 * 1000, 5 * 60 * 1000, 'hm');
+    resolutionLabel = '5 min (średnia)';
+    spanLabel = 'ostatnie 12 godzin';
+  } else if (range === '24h') {
+    points = aggregateTelemetryBuckets(minuteTelemetryBuckets, nowMs - 24 * 60 * 60 * 1000, 10 * 60 * 1000, 'dhm');
+    resolutionLabel = '10 min (średnia)';
+    spanLabel = 'ostatnie 24 godziny';
+  } else if (range === '3d') {
+    points = aggregateTelemetryBuckets(quarterHourTelemetryBuckets, nowMs - 3 * 24 * 60 * 60 * 1000, 30 * 60 * 1000, 'dhm');
+    resolutionLabel = '30 min (średnia)';
+    spanLabel = 'ostatnie 3 dni';
+  } else if (range === '7d') {
+    points = aggregateTelemetryBuckets(quarterHourTelemetryBuckets, nowMs - 7 * 24 * 60 * 60 * 1000, 60 * 60 * 1000, 'dhm');
+    resolutionLabel = '1 godz. (średnia)';
+    spanLabel = 'ostatni 1 tydzień';
+  } else {
+    points = aggregateTelemetryBuckets(quarterHourTelemetryBuckets, nowMs - 14 * 24 * 60 * 60 * 1000, 2 * 60 * 60 * 1000, 'dhm');
+    resolutionLabel = '2 godz. (średnia)';
+    spanLabel = 'ostatnie 2 tygodnie';
+  }
+
+  return {
+    range,
+    history: points,
+    current: latestSystemMetric,
+    meta: {
+      resolutionLabel,
+      spanLabel,
+      sampleCount: points.length,
+      oldestTimestamp: points.length > 0 ? points[0].timestamp : null,
+    },
+  };
+}
+
 function sampleSystemTelemetry(now: Date = new Date()): SystemMetricsPoint {
   const currCpu = readCpuTotals();
   let cpuPercent = 0;
@@ -2498,7 +2840,8 @@ function sampleSystemTelemetry(now: Date = new Date()): SystemMetricsPoint {
 
   const mem = readLinuxMemoryMb();
   const loadAvg1m = Number((os.loadavg()[0] || 0).toFixed(2));
-  const timeLabel = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
+  const nowMs = now.getTime();
+  const timeLabel = formatTelemetryLabel(nowMs, 'hms');
 
   const point: SystemMetricsPoint = {
     timestamp: now.toISOString(),
@@ -2515,9 +2858,22 @@ function sampleSystemTelemetry(now: Date = new Date()): SystemMetricsPoint {
 
   latestSystemMetric = point;
   systemMetricsHistory.push(point);
-  if (systemMetricsHistory.length > MAX_TELEMETRY_POINTS) {
-    systemMetricsHistory.shift();
+  if (systemMetricsHistory.length > MAX_REALTIME_POINTS) {
+    systemMetricsHistory.splice(0, systemMetricsHistory.length - MAX_REALTIME_POINTS);
   }
+
+  accumulateTelemetryBucket(minuteTelemetryBuckets, 60 * 1000, MAX_MINUTE_BUCKETS, point, nowMs);
+  accumulateTelemetryBucket(quarterHourTelemetryBuckets, 15 * 60 * 1000, MAX_QUARTER_HOUR_BUCKETS, point, nowMs);
+
+  const currentMinuteStart = Math.floor(nowMs / 60000) * 60000;
+  if (lastSavedMinuteStartMs === 0) {
+    lastSavedMinuteStartMs = currentMinuteStart;
+    savePersistedTelemetry();
+  } else if (currentMinuteStart !== lastSavedMinuteStartMs) {
+    lastSavedMinuteStartMs = currentMinuteStart;
+    savePersistedTelemetry();
+  }
+
   return point;
 }
 
@@ -2577,10 +2933,9 @@ setInterval(async () => {
       console.log(`[ZSMEBellController] DZWONEK START: ${item.name} o ${timeKey} (${resolvedStart.soundName})`);
       const res = await playSoundOnLinux(resolvedStart.soundId, currentVolume);
 
-      history.unshift({
-        id: `bell_${Date.now()}`,
-        timestamp: now.toISOString(),
-        timeStr: `${timeKey}:00`,
+      appendHistoryEvent({
+        idPrefix: 'bell',
+        timestamp: now,
         bellType: 'lesson_start',
         title: `Rozpoczęcie: ${item.name}`,
         soundName: resolvedStart.soundName,
@@ -2588,8 +2943,8 @@ setInterval(async () => {
         details:
           res.error ||
           `Głośność: ${currentVolume}%, Silnik: ${res.tool}${resolvedStart.isRandomized ? ' (wylosowany na dzień)' : ''}`,
+        username: 'System',
       });
-      saveHistory();
     }
 
     // 2. Check end bell
@@ -2598,10 +2953,9 @@ setInterval(async () => {
       console.log(`[ZSMEBellController] DZWONEK KONIEC: ${item.name} o ${timeKey} (${resolvedEnd.soundName})`);
       const res = await playSoundOnLinux(resolvedEnd.soundId, currentVolume);
 
-      history.unshift({
-        id: `bell_${Date.now()}`,
-        timestamp: now.toISOString(),
-        timeStr: `${timeKey}:00`,
+      appendHistoryEvent({
+        idPrefix: 'bell',
+        timestamp: now,
         bellType: 'lesson_end',
         title: `Koniec: ${item.name}`,
         soundName: resolvedEnd.soundName,
@@ -2609,8 +2963,8 @@ setInterval(async () => {
         details:
           res.error ||
           `Głośność: ${currentVolume}%, Silnik: ${res.tool}${resolvedEnd.isRandomized ? ' (wylosowany na dzień)' : ''}`,
+        username: 'System',
       });
-      saveHistory();
     }
 
     // 3. Check warning pre-bell
@@ -2636,10 +2990,9 @@ setInterval(async () => {
           console.log(`[ZSMEBellController] DZWONEK PRZYWOŁAWCZY przed: ${item.name} o ${timeKey}`);
           const res = await playSoundOnLinux(resolvedWarn.soundId, Math.max(50, currentVolume - 10));
 
-          history.unshift({
-            id: `bell_${Date.now()}`,
-            timestamp: now.toISOString(),
-            timeStr: `${timeKey}:00`,
+          appendHistoryEvent({
+            idPrefix: 'bell',
+            timestamp: now,
             bellType: 'warning',
             title: `Przywoławczy (1 min): ${item.name}`,
             soundName: resolvedWarn.soundName,
@@ -2647,8 +3000,8 @@ setInterval(async () => {
             details:
               res.error ||
               `Głośność: ${currentVolume - 10}%, Silnik: ${res.tool}${resolvedWarn.isRandomized ? ' (wylosowany na dzień)' : ''}`,
+            username: 'System',
           });
-          saveHistory();
         }
       }
     }
@@ -2672,16 +3025,44 @@ app.post('/api/auth/login', (req: Request, res: Response) => {
   const trimmedUser = username.trim();
   const user = authStore.users.find((u) => u.username.toLowerCase() === trimmedUser.toLowerCase());
   if (!user || !verifyPassword(password, user.passwordHash)) {
+    appendHistoryEvent({
+      idPrefix: 'login_err',
+      bellType: 'user_login',
+      title: 'Nieudana próba logowania',
+      soundName: 'Autoryzacja WWW',
+      status: 'error',
+      details: `Nieprawidłowy login lub hasło (IP: ${req.ip || 'lokalne'})`,
+      username: trimmedUser || '(nieznany)',
+    });
     return res.status(401).json({ success: false, error: 'Nieprawidłowy login lub hasło' });
   }
 
   if (!user.active) {
+    appendHistoryEvent({
+      idPrefix: 'login_blk',
+      bellType: 'user_login',
+      title: 'Próba logowania na zablokowane konto',
+      soundName: 'Autoryzacja WWW',
+      status: 'error',
+      details: `Konto zablokowane (IP: ${req.ip || 'lokalne'})`,
+      username: user.username,
+    });
     return res.status(403).json({ success: false, error: 'To konto użytkownika zostało zablokowane przez administratora' });
   }
 
   const ctx = resolveUserContext(user);
   const token = createSessionToken(user);
   setSessionCookie(req, res, token);
+
+  appendHistoryEvent({
+    idPrefix: 'login',
+    bellType: 'user_login',
+    title: 'Zalogowano do panelu sterowania',
+    soundName: ctx.group?.name || 'Użytkownik',
+    status: 'simulated',
+    details: `Logowanie pomyślne (${user.displayName})`,
+    username: user.username,
+  });
 
   res.json({
     success: true,
@@ -2691,7 +3072,19 @@ app.post('/api/auth/login', (req: Request, res: Response) => {
 });
 
 app.post('/api/auth/logout', (req: Request, res: Response) => {
+  const ctx = verifySessionToken(extractRequestToken(req));
   clearSessionCookie(req, res);
+  if (ctx?.user) {
+    appendHistoryEvent({
+      idPrefix: 'logout',
+      bellType: 'user_logout',
+      title: 'Wylogowano z panelu sterowania',
+      soundName: ctx.group?.name || 'Użytkownik',
+      status: 'simulated',
+      details: `Zakończenie sesji (${ctx.user.displayName})`,
+      username: ctx.user.username,
+    });
+  }
   res.json({ success: true });
 });
 
@@ -2714,6 +3107,9 @@ app.post('/api/auth/change-credentials', requireAuth, (req: AuthenticatedRequest
   if (duplicate) {
     return res.status(409).json({ success: false, error: 'Podany login jest już zajęty przez innego użytkownika' });
   }
+
+  const prevUsername = ctx.user.username;
+  const passwordChanged = Boolean(newPassword !== undefined && newPassword !== '');
 
   if (newPassword !== undefined && newPassword !== '') {
     if (typeof newPassword !== 'string' || newPassword.length < 4) {
@@ -2738,6 +3134,16 @@ app.post('/api/auth/change-credentials', requireAuth, (req: AuthenticatedRequest
   const updatedCtx = resolveUserContext(ctx.user);
   const token = createSessionToken(ctx.user);
   setSessionCookie(req, res, token);
+
+  appendHistoryEvent({
+    idPrefix: 'cred',
+    bellType: 'user_action',
+    title: 'Zmiana własnych danych logowania',
+    soundName: ctx.user.username,
+    status: 'simulated',
+    details: `${prevUsername !== ctx.user.username ? `Nowy login: ${ctx.user.username}` : 'Login bez zmian'}${passwordChanged ? ', zmieniono hasło' : ''}`,
+    username: ctx.user.username,
+  });
 
   res.json({
     success: true,
@@ -2777,6 +3183,17 @@ app.post('/api/admin/groups', requireAnyPermission(['users_manage']), (req: Requ
 
   authStore.groups.push(newGroup);
   saveAuthStore();
+
+  appendHistoryEvent({
+    idPrefix: 'rbac_grp_add',
+    bellType: 'user_action',
+    title: `Utworzono grupę uprawnień: ${newGroup.name}`,
+    soundName: `${newGroup.permissions.length} uprawnień`,
+    status: 'simulated',
+    details: newGroup.description || 'Nowa grupa RBAC',
+    username: getRequestActor(req),
+  });
+
   res.json({ success: true, group: newGroup });
 });
 
@@ -2831,6 +3248,15 @@ app.put('/api/admin/groups/:id', requireAnyPermission(['users_manage']), (req: R
   }
 
   saveAuthStore();
+  appendHistoryEvent({
+    idPrefix: 'rbac_grp_upd',
+    bellType: 'user_action',
+    title: `Zmodyfikowano grupę uprawnień: ${group.name}`,
+    soundName: `${group.permissions.length} uprawnień`,
+    status: 'simulated',
+    details: group.description || 'Aktualizacja uprawnień grupy',
+    username: getRequestActor(req),
+  });
   res.json({ success: true, group });
 });
 
@@ -2855,6 +3281,15 @@ app.delete('/api/admin/groups/:id', requireAnyPermission(['users_manage']), (req
 
   authStore.groups.splice(idx, 1);
   saveAuthStore();
+  appendHistoryEvent({
+    idPrefix: 'rbac_grp_del',
+    bellType: 'user_action',
+    title: `Usunięto grupę uprawnień: ${group.name}`,
+    soundName: group.id,
+    status: 'simulated',
+    details: 'Usunięto grupę z systemu RBAC',
+    username: getRequestActor(req),
+  });
   res.json({ success: true });
 });
 
@@ -2892,6 +3327,15 @@ app.post('/api/admin/users', requireAnyPermission(['users_manage']), (req: Reque
 
   authStore.users.push(newUser);
   saveAuthStore();
+  appendHistoryEvent({
+    idPrefix: 'rbac_usr_add',
+    bellType: 'user_action',
+    title: `Dodano konto użytkownika: ${newUser.username}`,
+    soundName: group.name,
+    status: 'simulated',
+    details: `Nazwa: ${newUser.displayName}, Grupa: ${group.name}, Aktywne: ${newUser.active ? 'tak' : 'nie'}`,
+    username: getRequestActor(req),
+  });
   res.json({ success: true, user: toPublicUser(newUser) });
 });
 
@@ -2978,6 +3422,16 @@ app.put('/api/admin/users/:id', requireAnyPermission(['users_manage']), (req: Au
   }
 
   saveAuthStore();
+  const updatedGroupName = authStore.groups.find((g) => g.id === user.groupId)?.name || user.groupId;
+  appendHistoryEvent({
+    idPrefix: 'rbac_usr_upd',
+    bellType: 'user_action',
+    title: `Zaktualizowano konto użytkownika: ${user.username}`,
+    soundName: updatedGroupName,
+    status: 'simulated',
+    details: `Grupa: ${updatedGroupName}, Status: ${user.active ? 'aktywne' : 'zablokowane'}${typeof password === 'string' && password.length > 0 ? ', zresetowano hasło' : ''}`,
+    username: getRequestActor(req),
+  });
   res.json({ success: true, user: toPublicUser(user) });
 });
 
@@ -3002,6 +3456,15 @@ app.delete('/api/admin/users/:id', requireAnyPermission(['users_manage']), (req:
 
   authStore.users.splice(idx, 1);
   saveAuthStore();
+  appendHistoryEvent({
+    idPrefix: 'rbac_usr_del',
+    bellType: 'user_action',
+    title: `Usunięto konto użytkownika: ${target.username}`,
+    soundName: grp?.name || target.groupId,
+    status: 'simulated',
+    details: `Usunięty użytkownik: ${target.displayName} (${target.username})`,
+    username: getRequestActor(req),
+  });
   res.json({ success: true });
 });
 
@@ -3233,6 +3696,9 @@ app.get('/api/tv-data', async (_req: Request, res: Response) => {
       ...DEFAULT_TV_SLIDESHOW_CONFIG,
       ...(config.tvSlideshow || {}),
       slides: Array.isArray(config.tvSlideshow?.slides) ? config.tvSlideshow.slides : [],
+      specialSchedules: Array.isArray(config.tvSlideshow?.specialSchedules)
+        ? config.tvSlideshow.specialSchedules
+        : [],
     },
     weather,
     serverTime: now.toISOString(),
@@ -3436,12 +3902,34 @@ function validateHttpUrl(raw: unknown): string | null {
   }
 }
 
+function collectTvMediaFilenames(show?: TvSlideshowConfig | null): Set<string> {
+  const files = new Set<string>();
+  if (!show) return files;
+  for (const s of Array.isArray(show.slides) ? show.slides : []) {
+    if (s?.mediaFilename) files.add(path.basename(s.mediaFilename));
+  }
+  if (show.offHoursFallback?.mediaFilename) {
+    files.add(path.basename(show.offHoursFallback.mediaFilename));
+  }
+  for (const sch of Array.isArray(show.specialSchedules) ? show.specialSchedules : []) {
+    for (const s of Array.isArray(sch?.slides) ? sch.slides : []) {
+      if (s?.mediaFilename) files.add(path.basename(s.mediaFilename));
+    }
+  }
+  return files;
+}
+
 function sanitizeTvSlideshowConfig(raw: unknown): { ok: true; value: TvSlideshowConfig } | { ok: false; error: string } {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { ok: false, error: 'Nieprawidłowy format konfiguracji pokazu TV.' };
   }
   const src = raw as Record<string, unknown>;
   const validDisplayModes: TvDisplayMode[] = ['bells_only', 'interleaved', 'slides_with_bar', 'slides_only'];
+  const validSpecialModes: Exclude<TvDisplayMode, 'bells_only'>[] = [
+    'slides_with_bar',
+    'slides_only',
+    'interleaved',
+  ];
   const validShowDuring: TvShowDuring[] = ['always', 'breaks_only', 'outside_lessons'];
   const validTypes: TvSlideType[] = ['image', 'pdf', 'url', 'announcement'];
   const validFits: TvSlideFitMode[] = ['contain', 'cover'];
@@ -3459,82 +3947,145 @@ function sanitizeTvSlideshowConfig(raw: unknown): { ok: true; value: TvSlideshow
     ? Math.min(600, Math.max(3, Math.round(bellsDurationNum)))
     : DEFAULT_TV_SLIDESHOW_CONFIG.bellsDurationSeconds;
 
+  const sanitizeSlidesList = (
+    rawList: unknown[],
+    idPrefix: string
+  ): { ok: true; slides: TvSlideItem[] } | { ok: false; error: string } => {
+    const out: TvSlideItem[] = [];
+    for (let i = 0; i < rawList.length; i++) {
+      const item = rawList[i];
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const s = item as Record<string, unknown>;
+      const type = validTypes.includes(s.type as TvSlideType) ? (s.type as TvSlideType) : null;
+      if (!type) continue;
+
+      const id =
+        typeof s.id === 'string' && /^[a-zA-Z0-9_-]{3,80}$/.test(s.id.trim())
+          ? s.id.trim()
+          : `${idPrefix}_${Date.now()}_${i}`;
+      const title = sanitizeTvText(s.title, `Slajd ${i + 1}`, 140) || `Slajd ${i + 1}`;
+      const durationNum = Number(s.durationSeconds);
+      const durationSeconds = Number.isFinite(durationNum)
+        ? Math.min(3600, Math.max(2, Math.round(durationNum)))
+        : 10;
+
+      const publishStart = sanitizeSlideDateTime(s.publishStart);
+      const publishEnd = sanitizeSlideDateTime(s.publishEnd);
+      const fitMode = validFits.includes(s.fitMode as TvSlideFitMode) ? (s.fitMode as TvSlideFitMode) : 'contain';
+
+      const cleanSlide: TvSlideItem = {
+        id,
+        title,
+        type,
+        enabled: typeof s.enabled === 'boolean' ? s.enabled : true,
+        durationSeconds,
+        publishStart,
+        publishEnd,
+        fitMode,
+        createdAt: typeof s.createdAt === 'string' ? s.createdAt : new Date().toISOString(),
+      };
+
+      if (type === 'image' || type === 'pdf') {
+        const safeBase =
+          typeof s.mediaFilename === 'string'
+            ? path.basename(s.mediaFilename.trim())
+            : typeof s.mediaUrl === 'string'
+            ? path.basename(s.mediaUrl.trim())
+            : '';
+        if (!safeBase || !/^[a-zA-Z0-9._-]+$/.test(safeBase)) {
+          return { ok: false, error: `Slajd „${title}” nie ma prawidłowego pliku multimedialnego.` };
+        }
+        cleanSlide.mediaFilename = safeBase;
+        cleanSlide.mediaUrl = `/tv-media/${safeBase}`;
+        if (type === 'pdf') {
+          const pagesNum = Number(s.pageCount);
+          cleanSlide.pageCount = Number.isFinite(pagesNum) ? Math.min(500, Math.max(1, Math.round(pagesNum))) : 1;
+        }
+      } else if (type === 'url') {
+        const validUrl = validateHttpUrl(s.url);
+        if (!validUrl) {
+          return {
+            ok: false,
+            error: `Slajd „${title}” ma nieprawidłowy adres URL (wymagany protokół http:// lub https://).`,
+          };
+        }
+        cleanSlide.url = validUrl;
+      } else if (type === 'announcement') {
+        cleanSlide.textTitle = sanitizeTvText(s.textTitle, title, 160) || title;
+        cleanSlide.textBody =
+          typeof s.textBody === 'string' ? s.textBody.trim().slice(0, 1200) : '';
+        cleanSlide.textTheme = validThemes.includes(s.textTheme as TvAnnouncementTheme)
+          ? (s.textTheme as TvAnnouncementTheme)
+          : 'amber';
+      }
+
+      out.push(cleanSlide);
+    }
+    return { ok: true, slides: out };
+  };
+
   const rawSlides = Array.isArray(src.slides) ? src.slides.slice(0, 200) : [];
-  const sanitizedSlides: TvSlideItem[] = [];
+  const mainSlidesRes = sanitizeSlidesList(rawSlides, 'slide');
+  if (!mainSlidesRes.ok) {
+    return mainSlidesRes;
+  }
+  const sanitizedSlides = mainSlidesRes.slides;
 
-  for (let i = 0; i < rawSlides.length; i++) {
-    const item = rawSlides[i];
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-    const s = item as Record<string, unknown>;
-    const type = validTypes.includes(s.type as TvSlideType) ? (s.type as TvSlideType) : null;
-    if (!type) continue;
-
-    const id =
-      typeof s.id === 'string' && /^[a-zA-Z0-9_-]{3,80}$/.test(s.id.trim())
-        ? s.id.trim()
-        : `slide_${Date.now()}_${i}`;
-    const title = sanitizeTvText(s.title, `Slajd ${i + 1}`, 140) || `Slajd ${i + 1}`;
-    const durationNum = Number(s.durationSeconds);
-    const durationSeconds = Number.isFinite(durationNum)
-      ? Math.min(3600, Math.max(2, Math.round(durationNum)))
-      : 10;
-
-    const publishStart = sanitizeSlideDateTime(s.publishStart);
-    const publishEnd = sanitizeSlideDateTime(s.publishEnd);
-    const fitMode = validFits.includes(s.fitMode as TvSlideFitMode) ? (s.fitMode as TvSlideFitMode) : 'contain';
-
-    const cleanSlide: TvSlideItem = {
-      id,
-      title,
-      type,
-      enabled: typeof s.enabled === 'boolean' ? s.enabled : true,
-      durationSeconds,
-      publishStart,
-      publishEnd,
-      fitMode,
-      createdAt: typeof s.createdAt === 'string' ? s.createdAt : new Date().toISOString(),
-    };
-
-    if (type === 'image' || type === 'pdf') {
-      const safeBase =
-        typeof s.mediaFilename === 'string'
-          ? path.basename(s.mediaFilename.trim())
-          : typeof s.mediaUrl === 'string'
-          ? path.basename(s.mediaUrl.trim())
-          : '';
-      if (!safeBase || !/^[a-zA-Z0-9._-]+$/.test(safeBase)) {
-        return { ok: false, error: `Slajd „${title}” nie ma prawidłowego pliku multimedialnego.` };
-      }
-      cleanSlide.mediaFilename = safeBase;
-      cleanSlide.mediaUrl = `/tv-media/${safeBase}`;
-      if (type === 'pdf') {
-        const pagesNum = Number(s.pageCount);
-        cleanSlide.pageCount = Number.isFinite(pagesNum) ? Math.min(500, Math.max(1, Math.round(pagesNum))) : 1;
-      }
-    } else if (type === 'url') {
-      const validUrl = validateHttpUrl(s.url);
-      if (!validUrl) {
-        return {
-          ok: false,
-          error: `Slajd „${title}” ma nieprawidłowy adres URL (wymagany protokół http:// lub https://).`,
-        };
-      }
-      cleanSlide.url = validUrl;
-    } else if (type === 'announcement') {
-      cleanSlide.textTitle = sanitizeTvText(s.textTitle, title, 160) || title;
-      cleanSlide.textBody =
-        typeof s.textBody === 'string' ? s.textBody.trim().slice(0, 1200) : '';
-      cleanSlide.textTheme = validThemes.includes(s.textTheme as TvAnnouncementTheme)
-        ? (s.textTheme as TvAnnouncementTheme)
-        : 'amber';
+  const rawSpecials = Array.isArray(src.specialSchedules) ? src.specialSchedules.slice(0, 50) : [];
+  const sanitizedSpecialSchedules: TvSpecialSchedule[] = [];
+  for (let idx = 0; idx < rawSpecials.length; idx++) {
+    const rawItem = rawSpecials[idx];
+    if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) continue;
+    const sp = rawItem as Record<string, unknown>;
+    const spId =
+      typeof sp.id === 'string' && /^[a-zA-Z0-9_-]{3,80}$/.test(sp.id.trim())
+        ? sp.id.trim()
+        : `special_${Date.now()}_${idx}`;
+    const spName =
+      sanitizeTvText(sp.name, `Harmonogram specjalny ${idx + 1}`, 120) ||
+      `Harmonogram specjalny ${idx + 1}`;
+    const startAt = sanitizeSlideDateTime(sp.startAt);
+    const endAt = sanitizeSlideDateTime(sp.endAt);
+    if (!startAt || !endAt) {
+      return {
+        ok: false,
+        error: `Harmonogram specjalny „${spName}” musi mieć ustawioną datę i godzinę „od” oraz „do”.`,
+      };
+    }
+    if (endAt <= startAt) {
+      return {
+        ok: false,
+        error: `Harmonogram specjalny „${spName}”: czas zakończenia musi być późniejszy niż rozpoczęcia.`,
+      };
+    }
+    const spMode = validSpecialModes.includes(sp.displayMode as Exclude<TvDisplayMode, 'bells_only'>)
+      ? (sp.displayMode as Exclude<TvDisplayMode, 'bells_only'>)
+      : 'slides_with_bar';
+    const rawSpSlides = Array.isArray(sp.slides) ? sp.slides.slice(0, 100) : [];
+    const spSlidesRes = sanitizeSlidesList(rawSpSlides, 'sp_slide');
+    if (!spSlidesRes.ok) {
+      return spSlidesRes;
     }
 
-    sanitizedSlides.push(cleanSlide);
+    sanitizedSpecialSchedules.push({
+      id: spId,
+      name: spName,
+      enabled: typeof sp.enabled === 'boolean' ? sp.enabled : true,
+      startAt,
+      endAt,
+      displayMode: spMode,
+      slides: spSlidesRes.slides,
+      createdAt: typeof sp.createdAt === 'string' ? sp.createdAt : new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
   }
 
+  const allSlideIds = new Set<string>([
+    ...sanitizedSlides.map((sl) => sl.id),
+    ...sanitizedSpecialSchedules.flatMap((sch) => sch.slides.map((sl) => sl.id)),
+  ]);
   const pinnedRaw = typeof src.pinnedSlideId === 'string' ? src.pinnedSlideId.trim() : null;
-  const pinnedSlideId =
-    pinnedRaw && sanitizedSlides.some((sl) => sl.id === pinnedRaw) ? pinnedRaw : null;
+  const pinnedSlideId = pinnedRaw && allSlideIds.has(pinnedRaw) ? pinnedRaw : null;
 
   const timeRegex = /^([01]\d|2[0-3]):[0-5]\d$/;
   const activeHoursEnabled = Boolean(src.activeHoursEnabled);
@@ -3642,6 +4193,7 @@ function sanitizeTvSlideshowConfig(raw: unknown): { ok: true; value: TvSlideshow
       pinnedSlideId,
       updatedAt: new Date().toISOString(),
       slides: sanitizedSlides,
+      specialSchedules: sanitizedSpecialSchedules,
     },
   };
 }
@@ -3708,24 +4260,19 @@ app.post('/api/config', requireAuth, (req: AuthenticatedRequest, res: Response) 
       if (!sanitizedShow.ok) {
         return res.status(400).json({ success: false, error: sanitizedShow.error });
       }
-      const prevFiles = new Set([
-        ...(config.tvSlideshow?.slides || [])
-          .map((s) => s.mediaFilename)
-          .filter((f): f is string => Boolean(f)),
-        ...(config.tvSlideshow?.offHoursFallback?.mediaFilename
-          ? [config.tvSlideshow.offHoursFallback.mediaFilename]
-          : []),
-      ]);
-      const nextFiles = new Set([
-        ...sanitizedShow.value.slides
-          .map((s) => s.mediaFilename)
-          .filter((f): f is string => Boolean(f)),
-        ...(sanitizedShow.value.offHoursFallback?.mediaFilename
-          ? [sanitizedShow.value.offHoursFallback.mediaFilename]
-          : []),
-      ]);
+      const prevFiles = collectTvMediaFilenames(config.tvSlideshow);
+      const nextFiles = collectTvMediaFilenames(sanitizedShow.value);
       removedMediaFiles = Array.from(prevFiles).filter((f) => !nextFiles.has(f));
       incoming.tvSlideshow = sanitizedShow.value;
+    }
+
+    const prevConfigSnapshot = { ...config };
+    const changedKeys: string[] = [];
+    for (const [key, nextVal] of Object.entries(incoming)) {
+      const prevVal = (prevConfigSnapshot as unknown as Record<string, unknown>)[key];
+      if (JSON.stringify(prevVal) !== JSON.stringify(nextVal)) {
+        changedKeys.push(key);
+      }
     }
 
     config = { ...config, ...incoming } as AppConfig;
@@ -3733,13 +4280,105 @@ app.post('/api/config', requireAuth, (req: AuthenticatedRequest, res: Response) 
     amplifierLastAutoWindowKey = null;
     fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
 
+    const actorUsername = ctx.user?.username || 'Operator';
+
     // Delete orphaned TV slideshow media files safely inside TV_MEDIA_DIR
     for (const filename of removedMediaFiles) {
       const target = path.resolve(TV_MEDIA_DIR, path.basename(filename));
       if (target.startsWith(TV_MEDIA_DIR + path.sep) && fs.existsSync(target)) {
         try {
           fs.unlinkSync(target);
+          appendHistoryEvent({
+            idPrefix: 'tv_del',
+            bellType: 'file_delete',
+            title: 'Usunięto nieużywany plik pokazu TV',
+            soundName: path.basename(filename),
+            status: 'simulated',
+            details: 'Plik usunięty automatycznie po wycofaniu ze slajdów / ekranu po godzinach',
+            username: actorUsername,
+          });
         } catch {}
+      }
+    }
+
+    if (changedKeys.length > 0) {
+      const sectionLabels: Record<string, string> = {
+        schoolName: 'Nazwa szkoły',
+        schoolSubtitle: 'Podtytuł szkoły',
+        activeProfileId: 'Aktywny profil dzwonków',
+        schedules: 'Harmonogramy lekcji i dzwonki',
+        weekMapping: 'Przypisanie dni tygodnia',
+        defaultStartSoundId: 'Domyślny dzwonek na lekcję',
+        defaultEndSoundId: 'Domyślny dzwonek na przerwę',
+        defaultWarningSoundId: 'Domyślny dzwonek przywoławczy',
+        warningBellEnabled: 'Dzwonek przywoławczy',
+        defaultWarningMinutes: 'Czas dzwonka przywoławczego',
+        playWarningOnBreakEnd: 'Przywoławczy przed końcem przerwy',
+        holidays: 'Kalendarz i dni wolne',
+        masterVolume: 'Głośność główna',
+        volumeSchedule: 'Harmonogram głośności',
+        audioEngine: 'Silnik audio Linux',
+        audioDevice: 'Wyjście dźwiękowe',
+        soundFadeInMs: 'Narastanie dźwięku',
+        radioEnabled: 'Radio na przerwach',
+        radioStations: 'Lista stacji radiowych',
+        defaultRadioStationId: 'Domyślna stacja radiowa',
+        radioVolume: 'Głośność radia',
+        radioStartDelaySeconds: 'Opóźnienie startu radia',
+        radioStopBeforeBellSeconds: 'Zatrzymanie radia przed dzwonkiem',
+        amplifierControlEnabled: 'Sterownik wzmacniacza',
+        amplifierDevicePath: 'Port wzmacniacza',
+        amplifierAppendNewline: 'Format sygnału wzmacniacza',
+        amplifierRespectHolidays: 'Wzmacniacz w dni wolne',
+        amplifierSchedule: 'Harmonogram wzmacniacza',
+        tvDisplay: 'Wygląd ekranu TV',
+        tvSlideshow: 'Pokaz slajdów TV',
+        remoteBellsUrl: 'Adres katalogu dzwonków WWW',
+        bellRandomizer: 'Ustawienia losowania dzwonków',
+      };
+      const uniqueSections = Array.from(
+        new Set(
+          changedKeys
+            .filter((k) => k !== 'weekMappingVersion')
+            .map((k) => sectionLabels[k] || k)
+        )
+      );
+      if (uniqueSections.length > 0) {
+        const extraDetails: string[] = [];
+        if (changedKeys.includes('activeProfileId')) {
+          const prof = config.schedules.find((s) => s.id === config.activeProfileId);
+          if (prof) extraDetails.push(`Profil: ${prof.name}`);
+        }
+        if (changedKeys.includes('defaultStartSoundId')) {
+          extraDetails.push(`Na lekcję: ${findSoundNameById(config.defaultStartSoundId)}`);
+        }
+        if (changedKeys.includes('defaultEndSoundId')) {
+          extraDetails.push(`Na przerwę: ${findSoundNameById(config.defaultEndSoundId)}`);
+        }
+        if (changedKeys.includes('defaultWarningSoundId')) {
+          extraDetails.push(`Przywoławczy: ${findSoundNameById(config.defaultWarningSoundId)}`);
+        }
+        if (changedKeys.includes('masterVolume')) {
+          extraDetails.push(`Głośność: ${config.masterVolume}%`);
+        }
+        if (changedKeys.includes('tvSlideshow')) {
+          const spCount = config.tvSlideshow?.specialSchedules?.length ?? 0;
+          extraDetails.push(
+            `Slajdy: ${config.tvSlideshow?.slides?.length ?? 0}${spCount > 0 ? `, harmonogramy specjalne: ${spCount}` : ''}`
+          );
+        }
+        appendHistoryEvent({
+          idPrefix: 'cfg',
+          bellType: 'settings_change',
+          title: `Zmiana ustawień: ${uniqueSections.slice(0, 3).join(', ')}${uniqueSections.length > 3 ? ` (+${uniqueSections.length - 3})` : ''}`,
+          soundName: `${uniqueSections.length} sekcj${uniqueSections.length === 1 ? 'a' : 'e/i'}`,
+          status: 'simulated',
+          details:
+            extraDetails.length > 0
+              ? `${uniqueSections.join(', ')} | ${extraDetails.join(' · ')}`
+              : `Zmienione obszary: ${uniqueSections.join(', ')}`,
+          username: actorUsername,
+        });
       }
     }
 
@@ -3761,20 +4400,15 @@ app.post('/api/trigger-bell', requireAnyPermission(['manual_bell']), async (req:
 
   const result = await playSoundOnLinux(soundId, vol);
 
-  const now = new Date();
-  const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
-
-  history.unshift({
-    id: `bell_${Date.now()}`,
-    timestamp: now.toISOString(),
-    timeStr,
+  appendHistoryEvent({
+    idPrefix: 'bell',
     bellType: type as BellType,
     title,
     soundName,
     status: result.success ? (result.tool === 'simulation_mode' ? 'simulated' : 'played_linux') : 'error',
     details: result.error || `Ręczne wyzwolenie. Głośność: ${vol}%, Silnik: ${result.tool}`,
+    username: getRequestActor(req),
   });
-  saveHistory();
 
   res.json({
     success: result.success,
@@ -3853,6 +4487,16 @@ app.post('/api/sounds/upload', requireAnyPermission(['sounds_manage']), (req: Re
     customSounds.push(newSound);
     fs.writeFileSync(CUSTOM_SOUNDS_FILE, JSON.stringify(customSounds, null, 2));
 
+    appendHistoryEvent({
+      idPrefix: 'snd_add',
+      bellType: 'file_add',
+      title: `Dodano plik dźwiękowy: ${name}`,
+      soundName: filename ? path.basename(filename) : targetFileName,
+      status: 'simulated',
+      details: `Zapisano jako: ${targetFileName} (${Math.max(1, Math.round(buffer.length / 1024))} KB)`,
+      username: getRequestActor(req),
+    });
+
     res.json({ success: true, sound: newSound });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -3876,6 +4520,15 @@ app.delete('/api/sounds/:id', requireAnyPermission(['sounds_manage']), (req: Req
     customSounds.splice(idx, 1);
     fs.writeFileSync(CUSTOM_SOUNDS_FILE, JSON.stringify(customSounds, null, 2));
     cleanupInvalidRandomizerAssignments();
+    appendHistoryEvent({
+      idPrefix: 'snd_del',
+      bellType: 'file_delete',
+      title: `Usunięto plik dźwiękowy: ${sound.name}`,
+      soundName: sound.filename || sound.id,
+      status: 'simulated',
+      details: `ID dźwięku: ${sound.id}`,
+      username: getRequestActor(req),
+    });
     return res.json({ success: true });
   }
   res.status(404).json({ error: 'Nie znaleziono pliku' });
@@ -3960,6 +4613,16 @@ app.post('/api/tv-show/upload', requireAnyPermission(['tv_show_edit', 'volume_ed
         : 1
       : undefined;
 
+    appendHistoryEvent({
+      idPrefix: 'tv_add',
+      bellType: 'file_add',
+      title: isPdf ? 'Dodano dokument PDF do pokazu TV' : 'Dodano grafikę do pokazu TV',
+      soundName: path.basename(filename),
+      status: 'simulated',
+      details: `Plik serwera: ${targetFilename} (${Math.max(1, Math.round(buffer.length / 1024))} KB${isPdf && resolvedPageCount ? `, ${resolvedPageCount} str.` : ''})`,
+      username: getRequestActor(req),
+    });
+
     res.json({
       success: true,
       filename: targetFilename,
@@ -3978,17 +4641,28 @@ app.delete('/api/tv-show/media/:filename', requireAnyPermission(['tv_show_edit',
   if (!safeBase || !/^[a-zA-Z0-9._-]+$/.test(safeBase)) {
     return res.status(400).json({ success: false, error: 'Nieprawidłowa nazwa pliku.' });
   }
-  const stillUsed =
-    (config.tvSlideshow?.slides || []).some((s) => s.mediaFilename === safeBase) ||
-    config.tvSlideshow?.offHoursFallback?.mediaFilename === safeBase;
+  const stillUsed = collectTvMediaFilenames(config.tvSlideshow).has(safeBase);
   if (stillUsed) {
     return res.json({ success: true, skipped: true });
   }
   const targetPath = path.resolve(TV_MEDIA_DIR, safeBase);
+  let deleted = false;
   if (targetPath.startsWith(TV_MEDIA_DIR + path.sep) && fs.existsSync(targetPath)) {
     try {
       fs.unlinkSync(targetPath);
+      deleted = true;
     } catch {}
+  }
+  if (deleted) {
+    appendHistoryEvent({
+      idPrefix: 'tv_del',
+      bellType: 'file_delete',
+      title: 'Usunięto plik multimedialny pokazu TV',
+      soundName: safeBase,
+      status: 'simulated',
+      details: 'Plik usunięty z katalogu pokazu TV',
+      username: getRequestActor(req),
+    });
   }
   res.json({ success: true });
 });
@@ -4540,6 +5214,7 @@ app.post('/api/sounds/remote/download', requireAnyPermission(['sounds_manage']),
 
     let added = 0;
     let updated = 0;
+    const downloadedNames: string[] = [];
     const failed: { filename: string; error: string }[] = [];
 
     for (const item of rawFiles) {
@@ -4549,9 +5224,22 @@ app.post('/api/sounds/remote/download', requireAnyPermission(['sounds_manage']),
         const outcome = await downloadSingleRemoteBell(fileUrl, filename);
         if (outcome.status === 'added') added++;
         else updated++;
+        downloadedNames.push(outcome.sound?.name || path.basename(filename));
       } catch (err: any) {
         failed.push({ filename: String(filename), error: err.message || 'Błąd pobierania' });
       }
+    }
+
+    if (added > 0 || updated > 0) {
+      appendHistoryEvent({
+        idPrefix: 'rem_dl',
+        bellType: 'file_add',
+        title: `Pobrano dzwonki z katalogu WWW (${added} nowych, ${updated} zaktualiz.)`,
+        soundName: downloadedNames.slice(0, 3).join(', ') + (downloadedNames.length > 3 ? ` (+${downloadedNames.length - 3})` : ''),
+        status: 'simulated',
+        details: downloadedNames.join(', '),
+        username: getRequestActor(req),
+      });
     }
 
     const scanUrl =
@@ -4599,6 +5287,8 @@ app.post('/api/sounds/remote/sync', requireAnyPermission(['sounds_manage']), asy
     let added = 0;
     let skippedExisting = 0;
     let removed = 0;
+    const addedNames: string[] = [];
+    const removedNames: string[] = [];
     const failed: { filename: string; error: string }[] = [];
 
     for (const file of initialScan.files) {
@@ -4609,6 +5299,7 @@ app.post('/api/sounds/remote/sync', requireAnyPermission(['sounds_manage']), asy
       try {
         await downloadSingleRemoteBell(file.url, file.filename);
         added++;
+        addedNames.push(file.filename);
       } catch (err: any) {
         failed.push({ filename: file.filename, error: err.message || 'Błąd pobierania' });
       }
@@ -4617,6 +5308,7 @@ app.post('/api/sounds/remote/sync', requireAnyPermission(['sounds_manage']), asy
     if (removeStale && initialScan.staleLocalSynced.length > 0) {
       const staleIds = new Set(initialScan.staleLocalSynced.map((s) => s.id));
       for (const stale of initialScan.staleLocalSynced) {
+        removedNames.push(stale.name || stale.filename);
         if (stale.filename) {
           const p = path.resolve(SOUNDS_DIR, path.basename(stale.filename));
           if (p.startsWith(SOUNDS_DIR + path.sep) && fs.existsSync(p)) {
@@ -4631,6 +5323,30 @@ app.post('/api/sounds/remote/sync', requireAnyPermission(['sounds_manage']), asy
       removed = beforeCount - customSounds.length;
       fs.writeFileSync(CUSTOM_SOUNDS_FILE, JSON.stringify(customSounds, null, 2));
       cleanupInvalidRandomizerAssignments();
+    }
+
+    const actorUsername = getRequestActor(req);
+    if (added > 0) {
+      appendHistoryEvent({
+        idPrefix: 'rem_sync_add',
+        bellType: 'file_add',
+        title: `Synchronizacja katalogu WWW: dodano ${added} plików`,
+        soundName: addedNames.slice(0, 3).join(', ') + (addedNames.length > 3 ? ` (+${addedNames.length - 3})` : ''),
+        status: 'simulated',
+        details: addedNames.join(', '),
+        username: actorUsername,
+      });
+    }
+    if (removed > 0) {
+      appendHistoryEvent({
+        idPrefix: 'rem_sync_del',
+        bellType: 'file_delete',
+        title: `Synchronizacja katalogu WWW: usunięto ${removed} nieaktualnych plików`,
+        soundName: removedNames.slice(0, 3).join(', ') + (removedNames.length > 3 ? ` (+${removedNames.length - 3})` : ''),
+        status: 'simulated',
+        details: removedNames.join(', '),
+        username: actorUsername,
+      });
     }
 
     const updatedScan = await scanRemoteBellsDirectory(initialScan.directoryUrl);
@@ -4683,9 +5399,7 @@ app.post(
         });
       }
 
-      const hh = String(now.getHours()).padStart(2, '0');
-      const mm = String(now.getMinutes()).padStart(2, '0');
-      const ss = String(now.getSeconds()).padStart(2, '0');
+      const actorUsername = getRequestActor(req);
 
       if (scope === 'cycle' && singleDay === null) {
         const startMondayKey = req.body?.startFrom === 'next' ? nextWeekKey : currentWeekKey;
@@ -4711,17 +5425,16 @@ app.post(
           .map(([d, sid]) => `${RANDOMIZER_DAY_NAMES[Number(d)] || d}: ${findSoundNameById(sid)}`)
           .join(', ');
 
-        history.unshift({
-          id: `draw_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          timestamp: now.toISOString(),
-          timeStr: `${hh}:${mm}:${ss}`,
+        appendHistoryEvent({
+          idPrefix: 'draw',
+          timestamp: now,
           bellType: 'bell_draw',
           title: `Wylosowano harmonogram na ${noRepeatWeeks} tyg. bez powtórzeń (od ${startMondayKey})`,
           soundName: `${drawnWeekKeys.length} tyg. (${totalSlots} dni)`,
           status: 'simulated',
           details: `Pierwszy tydzień (${drawnWeekKeys[0]}): ${firstWeekSummary}`,
+          username: actorUsername,
         });
-        saveHistory();
 
         return res.json({
           success: true,
@@ -4784,14 +5497,13 @@ app.post(
         .map(([d, sid]) => `${RANDOMIZER_DAY_NAMES[Number(d)] || d}: ${findSoundNameById(sid)}`)
         .join(', ');
 
-      history.unshift({
-        id: `draw_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        timestamp: now.toISOString(),
-        timeStr: `${hh}:${mm}:${ss}`,
+      appendHistoryEvent({
+        idPrefix: 'draw',
+        timestamp: now,
         bellType: 'bell_draw',
         title:
           singleDay !== null
-            ? `Ponowne losowanie na dzień: ${RANDOMIZER_DAY_NAMES[singleDay]} (${targetWeekKey})`
+            ? `Przelosowano dzwonek na dzień: ${RANDOMIZER_DAY_NAMES[singleDay]} (${targetWeekKey})`
             : `Ręczne losowanie dzwonków (${scope === 'next' ? 'przyszły tydzień' : 'bieżący tydzień'} ${targetWeekKey})`,
         soundName:
           singleDay !== null
@@ -4799,8 +5511,8 @@ app.post(
             : `${Object.keys(drawnMap).length} dni`,
         status: 'simulated',
         details: summary,
+        username: actorUsername,
       });
-      saveHistory();
 
       res.json({
         success: true,
@@ -4863,23 +5575,19 @@ app.post(
       config.bellRandomizer = randCfg;
       fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
 
-      const hh = String(now.getHours()).padStart(2, '0');
-      const mm = String(now.getMinutes()).padStart(2, '0');
-      const ss = String(now.getSeconds()).padStart(2, '0');
       const newSoundName = findSoundNameById(soundId);
       const oldSoundName = oldSoundId ? findSoundNameById(oldSoundId) : 'brak';
 
-      history.unshift({
-        id: `assign_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        timestamp: now.toISOString(),
-        timeStr: `${hh}:${mm}:${ss}`,
+      appendHistoryEvent({
+        idPrefix: 'assign',
+        timestamp: now,
         bellType: 'bell_draw',
-        title: `Ręczna podmiana dzwonka: ${RANDOMIZER_DAY_NAMES[dayOfWeek] || dayOfWeek} (${weekKey})`,
+        title: `Zmiana dzwonka dnia: ${RANDOMIZER_DAY_NAMES[dayOfWeek] || dayOfWeek} (${weekKey})`,
         soundName: newSoundName,
         status: 'simulated',
         details: `${oldSoundName} → ${newSoundName}`,
+        username: getRequestActor(req),
       });
-      saveHistory();
 
       res.json({
         success: true,
@@ -4921,14 +5629,10 @@ app.post(
 
       const updatedCfg = getBellRandomizerConfig();
       const dailyStatus = getDailyRandomBellStatus(now);
-      const hh = String(now.getHours()).padStart(2, '0');
-      const mm = String(now.getMinutes()).padStart(2, '0');
-      const ss = String(now.getSeconds()).padStart(2, '0');
 
-      history.unshift({
-        id: `toggle_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        timestamp: now.toISOString(),
-        timeStr: `${hh}:${mm}:${ss}`,
+      appendHistoryEvent({
+        idPrefix: 'toggle',
+        timestamp: now,
         bellType: 'bell_draw',
         title: enabled
           ? 'Włączono wylosowane dzwonki na dzień'
@@ -4942,8 +5646,8 @@ app.post(
             ? `Dzisiaj obowiązuje wylosowana melodia: ${dailyStatus.soundName}`
             : 'Aktywowano tryb dzwonków wylosowanych w wybrane dni tygodnia'
           : 'Dzwonki grają według ustawień domyślnych w harmonogramie lekcji',
+        username: getRequestActor(req),
       });
-      saveHistory();
 
       res.json({
         success: true,
@@ -4965,20 +5669,40 @@ app.get('/api/history', requireAnyPermission(['logs_view', 'dashboard_view']), (
   res.json(history);
 });
 
-app.post('/api/history/clear', requireAnyPermission(['logs_view']), (_req: Request, res: Response) => {
+app.post('/api/history/clear', requireAnyPermission(['logs_view']), (req: Request, res: Response) => {
+  const actor = getRequestActor(req);
   history = [];
   saveHistory();
+  appendHistoryEvent({
+    idPrefix: 'hist_clr',
+    bellType: 'user_action',
+    title: 'Wyczyszczono dziennik zdarzeń',
+    soundName: 'Dziennik',
+    status: 'simulated',
+    details: 'Poprzednie wpisy dziennika zostały usunięte przez operatora',
+    username: actor,
+  });
   res.json({ success: true });
 });
 
 // 9. Temporary mute toggle (Protected)
 app.post('/api/set-mute', requireAnyPermission(['manual_bell']), (req: Request, res: Response) => {
   const { muteUntil } = req.body; // ISO string or null
+  const actor = getRequestActor(req);
   config.muteUntil = muteUntil;
   if (muteUntil && radioStatus.isPlaying) {
-    stopRadioStream('Wyciszenie systemu');
+    stopRadioStream('Wyciszenie systemu', true, actor);
   }
   fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
+  appendHistoryEvent({
+    idPrefix: 'mute',
+    bellType: 'settings_change',
+    title: muteUntil ? 'Włączono tryb cichy (wyciszenie dzwonków)' : 'Wyłączono tryb cichy (wznowiono dzwonki)',
+    soundName: 'Tryb cichy',
+    status: 'simulated',
+    details: muteUntil ? `Wyciszenie aktywne do: ${muteUntil}` : 'Dzwonki automatyczne ponownie aktywne',
+    username: actor,
+  });
   res.json({ success: true, muteUntil: config.muteUntil });
 });
 
@@ -4995,7 +5719,12 @@ app.post('/api/radio/play', requireAnyPermission(['radio_control']), (req: Reque
   }
 
   manuallyStoppedBreakKey = null;
-  const result = startRadioStream(station, 'manual', typeof volume === 'number' ? volume : config.radioVolume);
+  const result = startRadioStream(
+    station,
+    'manual',
+    typeof volume === 'number' ? volume : config.radioVolume,
+    getRequestActor(req)
+  );
   res.json({
     success: result.success,
     tool: result.tool,
@@ -5005,11 +5734,11 @@ app.post('/api/radio/play', requireAnyPermission(['radio_control']), (req: Reque
   });
 });
 
-app.post('/api/radio/stop', requireAnyPermission(['radio_control']), (_req: Request, res: Response) => {
+app.post('/api/radio/stop', requireAnyPermission(['radio_control']), (req: Request, res: Response) => {
   if (activeBreakRadioKey) {
     manuallyStoppedBreakKey = activeBreakRadioKey;
   }
-  stopRadioStream('Zatrzymano ręcznie przez operatora');
+  stopRadioStream('Zatrzymano ręcznie przez operatora', true, getRequestActor(req));
   res.json({ success: true, radioStatus });
 });
 
@@ -5117,6 +5846,15 @@ app.post(
       if (config.amplifierControlEnabled) {
         handleAmplifierScheduleTick(new Date());
       }
+      appendHistoryEvent({
+        idPrefix: 'amp_auto',
+        bellType: 'user_action',
+        title: 'Przywrócono automatyczny harmonogram wzmacniacza',
+        soundName: config.amplifierDevicePath || '/dev/tty1',
+        status: 'simulated',
+        details: 'Usunięto ręczne wymuszenie stanu wzmacniacza',
+        username: getRequestActor(req),
+      });
       return res.json({
         success: true,
         message: 'Przywrócono automatyczny harmonogram pracy wzmacniacza.',
@@ -5140,7 +5878,8 @@ app.post(
       'manual',
       action === 'on' ? 'Ręczne uruchomienie wzmacniacza' : 'Ręczne wyłączenie wzmacniacza',
       typeof devicePath === 'string' ? devicePath : undefined,
-      typeof appendNewline === 'boolean' ? appendNewline : undefined
+      typeof appendNewline === 'boolean' ? appendNewline : undefined,
+      getRequestActor(req)
     );
 
     if (!result.success) {
@@ -5160,12 +5899,9 @@ app.post(
   }
 );
 
-// 10c. Real-time Debian CPU & RAM telemetry history (Protected)
-app.get('/api/system-metrics', requireAnyPermission(['dashboard_view']), (_req: Request, res: Response) => {
-  res.json({
-    history: systemMetricsHistory,
-    current: latestSystemMetric,
-  });
+// 10c. Real-time & historical Debian CPU, Temperature & RAM telemetry (Protected)
+app.get('/api/system-metrics', requireAnyPermission(['dashboard_view']), (req: Request, res: Response) => {
+  res.json(buildTelemetryResponse(req.query?.range));
 });
 
 // 11. Debian 13 configuration exporter (Protected)
@@ -6300,6 +7036,16 @@ app.post('/api/debian/git-config', requireAnyPermission(['debian_view']), async 
     };
     saveDebianGitConfig(newConfig);
 
+    appendHistoryEvent({
+      idPrefix: 'deb_git',
+      bellType: 'settings_change',
+      title: 'Skonfigurowano repozytorium aktualizacji Git',
+      soundName: resolvedBranch,
+      status: 'simulated',
+      details: repoUrl,
+      username: getRequestActor(req),
+    });
+
     const checkResult = await performDebianUpdateCheck({ checkApt: false });
 
     res.json({
@@ -6312,7 +7058,7 @@ app.post('/api/debian/git-config', requireAnyPermission(['debian_view']), async 
   }
 });
 
-app.delete('/api/debian/git-config', requireAnyPermission(['debian_view']), async (_req: Request, res: Response) => {
+app.delete('/api/debian/git-config', requireAnyPermission(['debian_view']), async (req: Request, res: Response) => {
   try {
     saveDebianGitConfig(null);
     const gitInside = await runGitCommand(['rev-parse', '--is-inside-work-tree'], 4000);
@@ -6323,6 +7069,15 @@ app.delete('/api/debian/git-config', requireAnyPermission(['debian_view']), asyn
         await runGitCommand(['remote', 'remove', 'origin'], 4000);
       }
     }
+    appendHistoryEvent({
+      idPrefix: 'deb_git_del',
+      bellType: 'settings_change',
+      title: 'Odłączono repozytorium aktualizacji Git',
+      soundName: 'Git / Debian',
+      status: 'simulated',
+      details: 'Usunięto konfigurację repozytorium zdalnego',
+      username: getRequestActor(req),
+    });
     const checkResult = await performDebianUpdateCheck({ checkApt: false });
     res.json({
       success: true,
@@ -6355,6 +7110,16 @@ app.post('/api/debian/run-update', requireAnyPermission(['debian_view']), (req: 
   const rawTarget = req.body?.target;
   const target: 'all' | 'app' | 'system' =
     rawTarget === 'app' || rawTarget === 'system' ? rawTarget : 'all';
+
+  appendHistoryEvent({
+    idPrefix: 'deb_upd',
+    bellType: 'user_action',
+    title: `Uruchomiono aktualizację (${target === 'app' ? 'aplikacja' : target === 'system' ? 'system Debian' : 'aplikacja i Debian'})`,
+    soundName: 'Aktualizacja',
+    status: 'simulated',
+    details: `Cel aktualizacji: ${target}`,
+    username: getRequestActor(req),
+  });
 
   // Run asynchronously so client can poll live logs immediately
   void startDebianUpdateJob(target);
@@ -6405,7 +7170,17 @@ app.post('/api/debian/restart-service', requireAnyPermission(['debian_view']), a
       });
     }
 
-    console.log(`[ZSMEBellController] Zlecono restart usługi ${unitName} przez ${req.auth?.user.username || 'admin'}`);
+    const actorUsername = req.auth?.user.username || 'admin';
+    console.log(`[ZSMEBellController] Zlecono restart usługi ${unitName} przez ${actorUsername}`);
+    appendHistoryEvent({
+      idPrefix: 'deb_rst',
+      bellType: 'user_action',
+      title: `Zlecono restart usługi ${unitName}`,
+      soundName: 'Systemd',
+      status: 'simulated',
+      details: 'Restart usługi serwera aplikacji',
+      username: actorUsername,
+    });
     res.json({
       success: true,
       unitName,
@@ -6451,7 +7226,17 @@ app.post('/api/debian/reboot-system', requireAnyPermission(['debian_view']), asy
       });
     }
 
-    console.log(`[ZSMEBellController] Zlecono REBOOT systemu Debian 13 przez ${req.auth?.user.username || 'admin'}`);
+    const actorUsername = req.auth?.user.username || 'admin';
+    console.log(`[ZSMEBellController] Zlecono REBOOT systemu Debian 13 przez ${actorUsername}`);
+    appendHistoryEvent({
+      idPrefix: 'deb_rbt',
+      bellType: 'user_action',
+      title: 'Zlecono ponowne uruchomienie serwera Debian 13',
+      soundName: 'Reboot systemu',
+      status: 'simulated',
+      details: 'Restart całego serwera zlecony z panelu WWW',
+      username: actorUsername,
+    });
     res.json({
       success: true,
       message: 'Zaplanowano ponowne uruchomienie serwera Debian 13 za 2 sekundy...',
@@ -6839,6 +7624,15 @@ app.post('/api/terminal/unlock', requireAnyPermission(['terminal_access']), (req
     const lockedUntil = nextFailures >= TERMINAL_UNLOCK_MAX_FAILURES ? now + TERMINAL_UNLOCK_LOCKOUT_MS : 0;
     terminalUnlockFailures.set(attemptKey, { failures: nextFailures, lockedUntil });
     console.warn(`[ZSMEBellController] Nieudana próba odblokowania terminala root przez użytkownika: ${ctx.user.username}`);
+    appendHistoryEvent({
+      idPrefix: 'term_fail',
+      bellType: 'user_action',
+      title: 'Nieudana próba odblokowania terminala root',
+      soundName: 'Terminal Root',
+      status: 'error',
+      details: `Nieprawidłowe hasło root (próba ${nextFailures}/${TERMINAL_UNLOCK_MAX_FAILURES})`,
+      username: ctx.user.username,
+    });
     return res.status(403).json({
       success: false,
       error:
@@ -6853,6 +7647,15 @@ app.post('/api/terminal/unlock', requireAnyPermission(['terminal_access']), (req
   const sess = getOrCreateTerminalSession(sid, ctx.user.id);
   const { token, expiresAt } = createTerminalToken(ctx, sid);
   console.log(`[ZSMEBellController] Odblokowano Terminal Root (sesja WWW: ${ctx.user.username})`);
+  appendHistoryEvent({
+    idPrefix: 'term_unl',
+    bellType: 'user_action',
+    title: 'Odblokowano Terminal Root',
+    soundName: 'Terminal Root',
+    status: 'simulated',
+    details: `Sesja terminala w katalogu ${sess.cwd}`,
+    username: ctx.user.username,
+  });
 
   res.json({
     success: true,
@@ -6880,6 +7683,15 @@ app.post('/api/terminal/lock', requireAnyPermission(['terminal_access']), (req: 
       }
     }
     terminalSessions.delete(verified.sid);
+    appendHistoryEvent({
+      idPrefix: 'term_lck',
+      bellType: 'user_action',
+      title: 'Zablokowano Terminal Root',
+      soundName: 'Terminal Root',
+      status: 'simulated',
+      details: 'Sesja terminala zamknięta przez użytkownika',
+      username: ctx.user.username,
+    });
   }
   res.json({ success: true });
 });

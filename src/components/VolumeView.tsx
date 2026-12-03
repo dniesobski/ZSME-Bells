@@ -425,6 +425,9 @@ export const VolumeView: React.FC<VolumeViewProps> = ({
           ...(config.tvSlideshow || {}),
           showClockBarOnSlides: showSlideClockBar,
           slides: Array.isArray(config.tvSlideshow?.slides) ? config.tvSlideshow.slides : [],
+          specialSchedules: Array.isArray(config.tvSlideshow?.specialSchedules)
+            ? config.tvSlideshow.specialSchedules
+            : [],
         },
       });
       setSaveSuccess(true);

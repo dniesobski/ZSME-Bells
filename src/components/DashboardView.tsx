@@ -31,10 +31,23 @@ import {
   BellHistoryEntry,
   SoundTrack,
   SystemMetricsPoint,
+  SystemMetricsResponse,
   SystemStatus,
+  TelemetryRange,
 } from '../types/bell';
 import { bellPlayer } from '../utils/audioPlayer';
 import { apiFetch } from '../utils/apiClient';
+
+const TELEMETRY_RANGE_OPTIONS: { id: TelemetryRange; label: string; pollMs: number }[] = [
+  { id: '60s', label: '60 s', pollMs: 0 },
+  { id: '5m', label: '5 min', pollMs: 5000 },
+  { id: '1h', label: '1 godz.', pollMs: 30000 },
+  { id: '12h', label: '12 godz.', pollMs: 30000 },
+  { id: '24h', label: '24 godz.', pollMs: 30000 },
+  { id: '3d', label: '3 dni', pollMs: 60000 },
+  { id: '7d', label: '1 tydz.', pollMs: 60000 },
+  { id: '14d', label: '2 tyg.', pollMs: 60000 },
+];
 
 interface TelemetryTooltipProps {
   active?: boolean;
@@ -54,6 +67,19 @@ const formatRamAmount = (mb: number) => {
   return `${mb} MB`;
 };
 
+const formatPointFullDateTime = (point: SystemMetricsPoint, fallbackLabel?: string) => {
+  const d = new Date(point.timestamp);
+  if (Number.isNaN(d.getTime())) return fallbackLabel || point.timeLabel;
+  return d.toLocaleString('pl-PL', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+};
+
 const TelemetryTooltip: React.FC<TelemetryTooltipProps> = ({ active, payload, label }) => {
   if (!active || !payload || payload.length === 0) return null;
   const point = payload[0]?.payload;
@@ -62,7 +88,7 @@ const TelemetryTooltip: React.FC<TelemetryTooltipProps> = ({ active, payload, la
   return (
     <div className="bg-slate-950/95 border border-slate-700 rounded-lg px-3 py-2 shadow-xl text-xs space-y-1.5">
       <div className="font-mono text-slate-300 font-semibold border-b border-slate-800 pb-1">
-        Czas: {label || point.timeLabel}
+        Czas: {formatPointFullDateTime(point, label)}
       </div>
       <div className="flex items-center justify-between gap-4">
         <span className="flex items-center gap-1.5 text-amber-300">
@@ -143,22 +169,35 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [isTogglingRandomBells, setIsTogglingRandomBells] = useState(false);
   const [testingMsg, setTestingMsg] = useState<string | null>(null);
   const [metricsHistory, setMetricsHistory] = useState<SystemMetricsPoint[]>([]);
+  const [selectedMetricsRange, setSelectedMetricsRange] = useState<TelemetryRange>('60s');
+  const [metricsMeta, setMetricsMeta] = useState<SystemMetricsResponse['meta'] | null>(null);
 
   useEffect(() => {
     let active = true;
-    apiFetch('/api/system-metrics')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (!active || !data || !Array.isArray(data.history)) return;
-        setMetricsHistory(data.history.slice(-60));
-      })
-      .catch(() => {});
+    const loadRangeMetrics = () => {
+      apiFetch(`/api/system-metrics?range=${encodeURIComponent(selectedMetricsRange)}`)
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data: SystemMetricsResponse | null) => {
+          if (!active || !data || !Array.isArray(data.history)) return;
+          setMetricsHistory(selectedMetricsRange === '60s' ? data.history.slice(-60) : data.history);
+          setMetricsMeta(data.meta || null);
+        })
+        .catch(() => {});
+    };
+
+    loadRangeMetrics();
+    const opt = TELEMETRY_RANGE_OPTIONS.find((o) => o.id === selectedMetricsRange);
+    const intervalId =
+      opt && opt.pollMs > 0 ? setInterval(loadRangeMetrics, opt.pollMs) : null;
+
     return () => {
       active = false;
+      if (intervalId) clearInterval(intervalId);
     };
-  }, []);
+  }, [selectedMetricsRange]);
 
   useEffect(() => {
+    if (selectedMetricsRange !== '60s') return;
     const point = status?.telemetry;
     if (!point) return;
     setMetricsHistory((prev) => {
@@ -168,7 +207,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       const next = [...prev, point];
       return next.length > 60 ? next.slice(next.length - 60) : next;
     });
-  }, [status?.telemetry]);
+  }, [status?.telemetry, selectedMetricsRange]);
 
   const latestMetric = status?.telemetry || metricsHistory[metricsHistory.length - 1] || null;
   const hasTempData = metricsHistory.some(
@@ -603,12 +642,30 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
             <div>
               <h3 className="text-sm font-bold text-white uppercase tracking-wider">
-                Wydajność Serwera Debian w Czasie Rzeczywistym (CPU, RAM i Temperatura)
+                Wydajność Serwera Debian (CPU, RAM i Temperatura)
               </h3>
               <p className="text-xs text-slate-400 mt-0.5">
-                Bieżące obciążenie procesora, temperatura CPU (sensors) oraz zajętość pamięci z ostatnich 60 sekund
+                Obciążenie procesora, temperatura CPU (sensors) oraz zajętość pamięci —{' '}
+                {metricsMeta?.spanLabel || 'ostatnie 60 sekund'}
               </p>
             </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1 bg-slate-900/90 border border-slate-700/80 rounded-lg p-1">
+            {TELEMETRY_RANGE_OPTIONS.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setSelectedMetricsRange(opt.id)}
+                className={`px-2 py-1 rounded text-[11px] font-medium transition-colors cursor-pointer ${
+                  selectedMetricsRange === opt.id
+                    ? 'bg-sky-500 text-slate-950 font-semibold'
+                    : 'text-slate-400 hover:text-white hover:bg-slate-800'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
           </div>
 
           <div className="flex flex-wrap items-center gap-3 text-xs">
@@ -786,7 +843,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </span>
           </div>
           <span className="font-mono text-slate-500 tabular-nums">
-            Próbkowanie: 1 s · Okno: {metricsHistory.length}/60 s
+            Rozdzielczość: {metricsMeta?.resolutionLabel || '1 s'} · Punktów: {metricsHistory.length}
+            {metricsMeta?.oldestTimestamp
+              ? ` · Od: ${new Date(metricsMeta.oldestTimestamp).toLocaleString('pl-PL', {
+                  day: '2-digit',
+                  month: '2-digit',
+                  hour: '2-digit',
+                  minute: '2-digit',
+                })}`
+              : ''}
           </span>
         </div>
       </div>

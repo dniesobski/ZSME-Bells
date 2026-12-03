@@ -350,6 +350,7 @@ export default function App() {
         setConfig(updatedConfig);
         await fetchStatus();
         await fetchTvData();
+        await fetchHistory();
         showNotification('Konfiguracja została pomyślnie zapisana na serwerze Debian!', 'success');
       } else {
         const errData = await res.json().catch(() => null);
@@ -426,6 +427,7 @@ export default function App() {
       }
       if (res.ok) {
         await fetchStatus();
+        await fetchHistory();
         showNotification(
           nextMute ? 'Dzwonki zostały wyciszone do końca dnia!' : 'Dzwonki zostały przywrócone!',
           'info'
@@ -459,6 +461,7 @@ export default function App() {
     }
     if (res.ok) {
       await fetchSounds();
+      await fetchHistory();
       showNotification('Plik audio dodany do bazy dzwonków!', 'success');
     } else {
       throw new Error('Błąd wgrywania');
@@ -475,6 +478,7 @@ export default function App() {
     }
     if (res.ok) {
       await fetchSounds();
+      await fetchHistory();
       showNotification('Plik został usunięty.', 'info');
     }
   };
@@ -488,7 +492,7 @@ export default function App() {
       return;
     }
     if (res.ok) {
-      setHistory([]);
+      await fetchHistory();
       showNotification('Historia została wyczyszczona.', 'info');
     }
   };

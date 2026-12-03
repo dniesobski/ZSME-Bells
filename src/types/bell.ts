@@ -8,7 +8,13 @@ export type BellType =
   | 'radio_stop'
   | 'amplifier_on'
   | 'amplifier_off'
-  | 'bell_draw';
+  | 'bell_draw'
+  | 'file_add'
+  | 'file_delete'
+  | 'user_login'
+  | 'user_logout'
+  | 'user_action'
+  | 'settings_change';
 
 export interface RadioStation {
   id: string;
@@ -129,6 +135,7 @@ export interface BellHistoryEntry {
   soundName: string;
   status: 'played_linux' | 'simulated' | 'error';
   details?: string;
+  username?: string;
 }
 
 export interface AppConfig {
@@ -213,6 +220,18 @@ export interface TvOffHoursFallback {
   title?: string;
 }
 
+export interface TvSpecialSchedule {
+  id: string;
+  name: string; // np. "Dzień wywiadówek"
+  enabled: boolean; // przełącznik Wł./Wył. pozwalający zachować i użyć ponownie później
+  startAt: string; // YYYY-MM-DDTHH:mm
+  endAt: string; // YYYY-MM-DDTHH:mm
+  displayMode?: Exclude<TvDisplayMode, 'bells_only'>; // domyślnie 'slides_with_bar'
+  slides: TvSlideItem[];
+  createdAt?: string;
+  updatedAt?: string;
+}
+
 export interface TvSlideshowConfig {
   enabled: boolean;
   displayMode: TvDisplayMode;
@@ -230,6 +249,7 @@ export interface TvSlideshowConfig {
   pinnedSlideId?: string | null;
   updatedAt?: string;
   slides: TvSlideItem[];
+  specialSchedules?: TvSpecialSchedule[];
 }
 
 export type TvDateFormat = 'full' | 'short' | 'numeric';
@@ -327,6 +347,8 @@ export interface RadioPlaybackStatus {
   tool?: string;
 }
 
+export type TelemetryRange = '60s' | '5m' | '1h' | '12h' | '24h' | '3d' | '7d' | '14d';
+
 export interface SystemMetricsPoint {
   timestamp: string;
   timeLabel: string;
@@ -338,6 +360,18 @@ export interface SystemMetricsPoint {
   cpuCores: number;
   cpuTempC: number | null;
   cpuTempSource?: string | null;
+}
+
+export interface SystemMetricsResponse {
+  range: TelemetryRange;
+  history: SystemMetricsPoint[];
+  current: SystemMetricsPoint | null;
+  meta?: {
+    resolutionLabel: string;
+    spanLabel: string;
+    sampleCount: number;
+    oldestTimestamp?: string | null;
+  };
 }
 
 export interface SystemStatus {

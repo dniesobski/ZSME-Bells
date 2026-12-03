@@ -77,6 +77,7 @@ export const DEFAULT_TV_SLIDESHOW_CONFIG: TvSlideshowConfig = {
   transition: 'fade',
   pinnedSlideId: null,
   slides: [],
+  specialSchedules: [],
 };
 
 export const DEFAULT_RADIO_STATIONS: RadioStation[] = [

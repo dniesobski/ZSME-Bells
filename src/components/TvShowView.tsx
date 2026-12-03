@@ -43,6 +43,7 @@ import {
   TvSlideFitMode,
   TvSlideItem,
   TvSlideshowConfig,
+  TvSpecialSchedule,
 } from '../types/bell';
 import { DEFAULT_TV_SLIDESHOW_CONFIG } from '../data/defaultConfig';
 import { apiFetch } from '../utils/apiClient';
@@ -50,13 +51,16 @@ import { getPdfPageCountFromBuffer } from '../utils/pdfTools';
 import {
   buildTvPlaylist,
   detectEmbeddableUrlSuggestion,
+  findActiveSpecialSchedule,
   formatDurationSeconds,
   formatLocalDateTimeInput,
   getSlideScheduleStatus,
   getSlideTotalDuration,
+  getSpecialScheduleStatus,
   isSafeHttpUrl,
   isWithinTvActiveHours,
   SlideScheduleStatus,
+  SpecialScheduleStatus,
 } from '../utils/tvSlideshow';
 import { PdfSlideCanvas } from './PdfSlideCanvas';
 
@@ -201,6 +205,7 @@ const normalizeSlideshowState = (raw?: Partial<TvSlideshowConfig>): TvSlideshowC
     mode: raw?.offHoursFallback?.mode || 'bells',
   },
   slides: Array.isArray(raw?.slides) ? raw.slides : [],
+  specialSchedules: Array.isArray(raw?.specialSchedules) ? raw.specialSchedules : [],
 });
 
 export const TvShowView: React.FC<TvShowViewProps> = ({
@@ -274,6 +279,25 @@ export const TvShowView: React.FC<TvShowViewProps> = ({
 
   // Inline Delete Confirmation State
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmDeleteSpecialId, setConfirmDeleteSpecialId] = useState<string | null>(null);
+
+  // Special Priority Schedules Modal State
+  const [editingSpecial, setEditingSpecial] = useState<TvSpecialSchedule | null>(null);
+  const [specialModalError, setSpecialModalError] = useState<string | null>(null);
+  const [specialAddTab, setSpecialAddTab] = useState<'file' | 'url' | 'announcement' | 'copy'>('file');
+  const spFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [spSelectedFile, setSpSelectedFile] = useState<File | null>(null);
+  const [spPdfPages, setSpPdfPages] = useState<number>(1);
+  const [spIsAnalyzing, setSpIsAnalyzing] = useState(false);
+  const [spIsUploading, setSpIsUploading] = useState(false);
+  const [spUrlInput, setSpUrlInput] = useState('');
+  const [spTextTitle, setSpTextTitle] = useState('');
+  const [spTextBody, setSpTextBody] = useState('');
+  const [spTextTheme, setSpTextTheme] = useState<TvAnnouncementTheme>('amber');
+  const [spSlideTitle, setSpSlideTitle] = useState('');
+  const [spSlideDuration, setSpSlideDuration] = useState<number>(12);
+  const [spSlideFitMode, setSpSlideFitMode] = useState<TvSlideFitMode>('contain');
+  const [spCopySourceId, setSpCopySourceId] = useState<string>('');
 
   // Playlist Preview Expansion State (for very large multi-page PDFs)
   const [showAllPreviewItems, setShowAllPreviewItems] = useState(false);
@@ -760,9 +784,24 @@ export const TvShowView: React.FC<TvShowViewProps> = ({
     [urlInput, slideDuration]
   );
 
-  const pinnedSlide = slideshow.pinnedSlideId
-    ? slideshow.slides.find((s) => s.id === slideshow.pinnedSlideId) || null
-    : null;
+  const specialSchedulesList = useMemo(
+    () => (Array.isArray(slideshow.specialSchedules) ? slideshow.specialSchedules : []),
+    [slideshow.specialSchedules]
+  );
+
+  const activeSpecialMatch = useMemo(
+    () => findActiveSpecialSchedule(slideshow, nowTick),
+    [slideshow, nowTick]
+  );
+
+  const pinnedSlide = useMemo(() => {
+    if (!slideshow.pinnedSlideId) return null;
+    return (
+      slideshow.slides.find((s) => s.id === slideshow.pinnedSlideId) ||
+      specialSchedulesList.flatMap((sch) => sch.slides || []).find((s) => s.id === slideshow.pinnedSlideId) ||
+      null
+    );
+  }, [slideshow.pinnedSlideId, slideshow.slides, specialSchedulesList]);
 
   const isCurrentlyActiveHours = isWithinTvActiveHours(slideshow, nowTick);
   const currentActiveDays = Array.isArray(slideshow.activeDays) ? slideshow.activeDays : TV_DAY_ORDER;
@@ -781,13 +820,307 @@ export const TvShowView: React.FC<TvShowViewProps> = ({
         : null,
     [offHoursCfg.mode, offHoursCfg.url]
   );
-  const existingMediaSlides = useMemo(
-    () =>
-      slideshow.slides.filter(
-        (s) => (s.type === 'image' || s.type === 'pdf') && Boolean(s.mediaUrl) && Boolean(s.mediaFilename)
-      ),
-    [slideshow.slides]
-  );
+  const existingMediaSlides = useMemo(() => {
+    const all = [
+      ...slideshow.slides,
+      ...specialSchedulesList.flatMap((sch) => sch.slides || []),
+    ].filter(
+      (s) => (s.type === 'image' || s.type === 'pdf') && Boolean(s.mediaUrl) && Boolean(s.mediaFilename)
+    );
+    const seen = new Set<string>();
+    return all.filter((s) => {
+      const key = s.mediaFilename || s.id;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }, [slideshow.slides, specialSchedulesList]);
+
+  const resetSpecialSlideDraftInputs = () => {
+    setSpecialModalError(null);
+    setSpSelectedFile(null);
+    setSpPdfPages(1);
+    setSpUrlInput('');
+    setSpTextTitle('');
+    setSpTextBody('');
+    setSpTextTheme('amber');
+    setSpSlideTitle('');
+    setSpSlideDuration(12);
+    setSpSlideFitMode('contain');
+    setSpCopySourceId('');
+    if (spFileInputRef.current) spFileInputRef.current.value = '';
+  };
+
+  const openCreateSpecialSchedule = () => {
+    const now = new Date();
+    const todayPrefix = formatLocalDateTimeInput(now).slice(0, 10);
+    const currentHHMM = formatLocalDateTimeInput(now).slice(11, 16);
+    let defaultStart = `${todayPrefix}T16:00`;
+    let defaultEnd = `${todayPrefix}T19:00`;
+    if (currentHHMM >= '16:00') {
+      defaultStart = formatLocalDateTimeInput(now);
+      defaultEnd = formatLocalDateTimeInput(new Date(now.getTime() + 3 * 3600 * 1000));
+    }
+    resetSpecialSlideDraftInputs();
+    setSpecialAddTab('file');
+    setEditingSpecial({
+      id: `special_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name: '',
+      enabled: true,
+      startAt: defaultStart,
+      endAt: defaultEnd,
+      displayMode: 'slides_with_bar',
+      slides: [],
+      createdAt: new Date().toISOString(),
+    });
+  };
+
+  const openEditSpecialSchedule = (sch: TvSpecialSchedule) => {
+    resetSpecialSlideDraftInputs();
+    setSpecialAddTab('file');
+    setEditingSpecial({
+      ...sch,
+      displayMode: sch.displayMode || 'slides_with_bar',
+      slides: (sch.slides || []).map((s) => ({ ...s })),
+    });
+  };
+
+  const handleToggleSpecialScheduleEnabled = async (id: string) => {
+    const nextSpecials = specialSchedulesList.map((sch) =>
+      sch.id === id ? { ...sch, enabled: !sch.enabled, updatedAt: new Date().toISOString() } : sch
+    );
+    await persistSlideshow({ ...slideshow, specialSchedules: nextSpecials });
+  };
+
+  const handleMoveSpecialSchedule = async (index: number, delta: -1 | 1) => {
+    const target = index + delta;
+    if (target < 0 || target >= specialSchedulesList.length) return;
+    const copy = [...specialSchedulesList];
+    const [removed] = copy.splice(index, 1);
+    copy.splice(target, 0, removed);
+    await persistSlideshow({ ...slideshow, specialSchedules: copy });
+  };
+
+  const handleDeleteSpecialSchedule = async (id: string) => {
+    const removedSch = specialSchedulesList.find((s) => s.id === id);
+    const removedSlideIds = new Set((removedSch?.slides || []).map((s) => s.id));
+    const nextPinned =
+      slideshow.pinnedSlideId && removedSlideIds.has(slideshow.pinnedSlideId)
+        ? null
+        : slideshow.pinnedSlideId;
+    const nextSpecials = specialSchedulesList.filter((s) => s.id !== id);
+    setConfirmDeleteSpecialId(null);
+    await persistSlideshow({
+      ...slideshow,
+      pinnedSlideId: nextPinned,
+      specialSchedules: nextSpecials,
+    });
+  };
+
+  const shiftScheduleTimesToToday = (startAt: string, endAt: string): { startAt: string; endAt: string } => {
+    const todayStr = formatLocalDateTimeInput(new Date()).slice(0, 10);
+    const startTime = startAt && startAt.length >= 16 ? startAt.slice(11, 16) : '16:00';
+    const endTime = endAt && endAt.length >= 16 ? endAt.slice(11, 16) : '19:00';
+    const nextStart = `${todayStr}T${startTime}`;
+    let nextEnd = `${todayStr}T${endTime}`;
+    if (nextEnd <= nextStart) {
+      const tomorrow = new Date();
+      tomorrow.setDate(tomorrow.getDate() + 1);
+      nextEnd = `${formatLocalDateTimeInput(tomorrow).slice(0, 10)}T${endTime}`;
+    }
+    return { startAt: nextStart, endAt: nextEnd };
+  };
+
+  const handleReuseSpecialToday = async (sch: TvSpecialSchedule) => {
+    const shifted = shiftScheduleTimesToToday(sch.startAt, sch.endAt);
+    const nextSpecials = specialSchedulesList.map((item) =>
+      item.id === sch.id
+        ? { ...item, ...shifted, enabled: true, updatedAt: new Date().toISOString() }
+        : item
+    );
+    await persistSlideshow({ ...slideshow, specialSchedules: nextSpecials });
+  };
+
+  const handleSpecialFileSelected = async (file: File | null) => {
+    setSpecialModalError(null);
+    setSpSelectedFile(file);
+    setSpPdfPages(1);
+    if (!file) return;
+    if (!spSlideTitle.trim()) {
+      setSpSlideTitle(file.name.replace(/\.[^.]+$/, ''));
+    }
+    const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+    if (isPdf) {
+      setSpIsAnalyzing(true);
+      try {
+        const buffer = await file.arrayBuffer();
+        const pages = await getPdfPageCountFromBuffer(buffer);
+        setSpPdfPages(pages);
+      } catch {
+        setSpPdfPages(1);
+      } finally {
+        setSpIsAnalyzing(false);
+      }
+    }
+  };
+
+  const handleAddSlideToDraftSpecial = async () => {
+    if (!editingSpecial) return;
+    setSpecialModalError(null);
+    const safeDuration = Math.min(3600, Math.max(2, Math.round(Number(spSlideDuration) || 12)));
+
+    if (specialAddTab === 'copy') {
+      const src = slideshow.slides.find((s) => s.id === spCopySourceId);
+      if (!src) {
+        setSpecialModalError('Wybierz slajd z listy powyżej, aby skopiować go do tego harmonogramu.');
+        return;
+      }
+      const cloned: TvSlideItem = {
+        ...src,
+        id: `sp_slide_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        enabled: true,
+        publishStart: null,
+        publishEnd: null,
+        createdAt: new Date().toISOString(),
+      };
+      setEditingSpecial((prev) => (prev ? { ...prev, slides: [...prev.slides, cloned] } : prev));
+      setSpCopySourceId('');
+      return;
+    }
+
+    if (specialAddTab === 'file') {
+      if (!spSelectedFile) {
+        setSpecialModalError('Wybierz zdjęcie (JPG/PNG/WEBP) lub plik PDF do dodania.');
+        return;
+      }
+      if (spSelectedFile.size > 35 * 1024 * 1024) {
+        setSpecialModalError('Plik jest zbyt duży (maksymalnie 35 MB).');
+        return;
+      }
+      setSpIsUploading(true);
+      try {
+        const base64Data = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = () => reject(new Error('Nie udało się odczytać pliku.'));
+          reader.readAsDataURL(spSelectedFile);
+        });
+        const res = await apiFetch('/api/tv-show/upload', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            base64Data,
+            filename: spSelectedFile.name,
+            pageCount: spPdfPages,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.success) {
+          throw new Error(data.error || 'Błąd przesyłania pliku na serwer.');
+        }
+        const newSlide: TvSlideItem = {
+          id: `sp_slide_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          title: spSlideTitle.trim() || spSelectedFile.name,
+          type: data.type,
+          enabled: true,
+          durationSeconds: safeDuration,
+          mediaFilename: data.filename,
+          mediaUrl: data.mediaUrl,
+          fitMode: spSlideFitMode,
+          ...(data.type === 'pdf' ? { pageCount: data.pageCount || spPdfPages } : {}),
+          createdAt: new Date().toISOString(),
+        };
+        setEditingSpecial((prev) => (prev ? { ...prev, slides: [...prev.slides, newSlide] } : prev));
+        setSpSelectedFile(null);
+        setSpPdfPages(1);
+        setSpSlideTitle('');
+        if (spFileInputRef.current) spFileInputRef.current.value = '';
+      } catch (err: any) {
+        setSpecialModalError(err?.message || 'Błąd przesyłania pliku.');
+      } finally {
+        setSpIsUploading(false);
+      }
+      return;
+    }
+
+    if (specialAddTab === 'url') {
+      const trimmed = spUrlInput.trim();
+      if (!isSafeHttpUrl(trimmed)) {
+        setSpecialModalError('Podaj poprawny adres URL zaczynający się od http:// lub https://');
+        return;
+      }
+      const newSlide: TvSlideItem = {
+        id: `sp_slide_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        title: spSlideTitle.trim() || new URL(trimmed).hostname,
+        type: 'url',
+        enabled: true,
+        durationSeconds: safeDuration,
+        url: trimmed,
+        createdAt: new Date().toISOString(),
+      };
+      setEditingSpecial((prev) => (prev ? { ...prev, slides: [...prev.slides, newSlide] } : prev));
+      setSpUrlInput('');
+      setSpSlideTitle('');
+      return;
+    }
+
+    if (!spTextTitle.trim() && !spTextBody.trim()) {
+      setSpecialModalError('Wpisz nagłówek lub treść komunikatu.');
+      return;
+    }
+    const newSlide: TvSlideItem = {
+      id: `sp_slide_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      title: spSlideTitle.trim() || spTextTitle.trim() || 'Komunikat specjalny',
+      type: 'announcement',
+      enabled: true,
+      durationSeconds: safeDuration,
+      textTitle: spTextTitle.trim() || spSlideTitle.trim() || 'Komunikat',
+      textBody: spTextBody.trim(),
+      textTheme: spTextTheme,
+      createdAt: new Date().toISOString(),
+    };
+    setEditingSpecial((prev) => (prev ? { ...prev, slides: [...prev.slides, newSlide] } : prev));
+    setSpTextTitle('');
+    setSpTextBody('');
+    setSpSlideTitle('');
+  };
+
+  const handleSaveSpecialSchedule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingSpecial) return;
+    setSpecialModalError(null);
+
+    const trimmedName = editingSpecial.name.trim();
+    if (!trimmedName) {
+      setSpecialModalError('Podaj nazwę harmonogramu specjalnego (np. Dzień wywiadówek).');
+      return;
+    }
+    if (!editingSpecial.startAt || !editingSpecial.endAt) {
+      setSpecialModalError('Ustaw datę i godzinę „Od” oraz „Do”.');
+      return;
+    }
+    if (editingSpecial.endAt <= editingSpecial.startAt) {
+      setSpecialModalError('Czas zakończenia „Do” musi być późniejszy niż rozpoczęcia „Od”.');
+      return;
+    }
+
+    const savedSchedule: TvSpecialSchedule = {
+      ...editingSpecial,
+      name: trimmedName,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const exists = specialSchedulesList.some((s) => s.id === savedSchedule.id);
+    const nextSpecials = exists
+      ? specialSchedulesList.map((s) => (s.id === savedSchedule.id ? savedSchedule : s))
+      : [...specialSchedulesList, savedSchedule];
+
+    setEditingSpecial(null);
+    await persistSlideshow({
+      ...slideshow,
+      specialSchedules: nextSpecials,
+    });
+  };
 
   const playlistPreviewData = useMemo(() => {
     const live = buildTvPlaylist(slideshow, status?.currentPeriod.type, nowTick);
@@ -908,6 +1241,37 @@ export const TvShowView: React.FC<TvShowViewProps> = ({
             <PinOff className="w-3.5 h-3.5" />
             <span>Odepnij i wróć do pętli</span>
           </button>
+        </div>
+      )}
+
+      {/* Priority Special Schedule Live Banner */}
+      {activeSpecialMatch && slideshow.enabled && !pinnedSlide && (
+        <div className="p-4 rounded-xl bg-emerald-500/15 border border-emerald-500/40 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-2.5 text-emerald-100 min-w-0">
+            <Sparkles className="w-4 h-4 text-emerald-400 shrink-0" />
+            <span>
+              Aktywny harmonogram priorytetowy:{' '}
+              <strong className="text-white">{activeSpecialMatch.schedule.name}</strong> (
+              {activeSpecialMatch.schedule.startAt.replace('T', ' ')} –{' '}
+              {activeSpecialMatch.schedule.endAt.replace('T', ' ')}) · zastępuje zwykłą pętlę slajdów.
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => openEditSpecialSchedule(activeSpecialMatch.schedule)}
+              className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 font-medium cursor-pointer whitespace-nowrap"
+            >
+              Edytuj
+            </button>
+            <button
+              type="button"
+              onClick={() => handleToggleSpecialScheduleEnabled(activeSpecialMatch.schedule.id)}
+              className="px-3 py-1.5 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-semibold cursor-pointer whitespace-nowrap"
+            >
+              Wyłącz priorytet
+            </button>
+          </div>
         </div>
       )}
 
@@ -1590,6 +1954,258 @@ export const TvShowView: React.FC<TvShowViewProps> = ({
           )}
         </div>
       </div>
+
+      {/* Priority / Special TV Schedules (e.g., Wywiadówki, Konsultacje, Dzień Otwarty) */}
+      <section
+        aria-labelledby="tv-special-schedules-heading"
+        className="bg-slate-800/80 border border-slate-700/80 rounded-xl p-5 shadow-sm space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-700/60">
+          <div className="min-w-0">
+            <h3
+              id="tv-special-schedules-heading"
+              className="text-sm font-bold text-white uppercase tracking-wider flex items-center gap-2"
+            >
+              <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>Harmonogramy priorytetowe / specjalne (np. Dzień wywiadówek)</span>
+            </h3>
+            <p className="text-xs text-slate-400 mt-0.5">
+              W wybranych godzinach „od–do” włączony harmonogram specjalny automatycznie przejmuje ekran TV (również poza zwykłymi godzinami emisji). Możesz go wyłączyć przełącznikiem bez usuwania, zmodyfikować i wykorzystać ponownie w innym terminie.
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={openCreateSpecialSchedule}
+            className="px-3.5 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold text-xs flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 shadow-sm"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Dodaj harmonogram specjalny</span>
+          </button>
+        </div>
+
+        {specialSchedulesList.length === 0 ? (
+          <div className="p-5 rounded-xl bg-slate-900/50 border border-dashed border-slate-700/80 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs">
+            <div className="space-y-1 text-center sm:text-left">
+              <div className="font-semibold text-slate-200">
+                Brak zapisanych harmonogramów priorytetowych
+              </div>
+              <p className="text-slate-400">
+                Utwórz osobny zestaw slajdów np. na wywiadówki (rozpiska sal i nauczycieli), dni otwarte lub konsultacje — włączaj go jednym przełącznikiem kiedy potrzebujesz.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={openCreateSpecialSchedule}
+              className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-amber-300 font-medium cursor-pointer whitespace-nowrap shrink-0"
+            >
+              Utwórz pierwszy harmonogram
+            </button>
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {specialSchedulesList.map((sch, idx) => {
+              const spStatus: SpecialScheduleStatus = getSpecialScheduleStatus(sch, nowTick);
+              const spActiveSlides = (sch.slides || []).filter(
+                (sl) => getSlideScheduleStatus(sl, nowTick) === 'active'
+              );
+              const spTotalSec = spActiveSlides.reduce(
+                (acc, sl) => acc + getSlideTotalDuration(sl),
+                0
+              );
+              const isLiveNow = activeSpecialMatch?.schedule.id === sch.id;
+              const modeLabel =
+                sch.displayMode === 'slides_only'
+                  ? 'Tylko slajdy'
+                  : sch.displayMode === 'interleaved'
+                  ? 'Naprzemiennie z dzwonkami'
+                  : 'Slajdy + pasek zegara';
+
+              return (
+                <div
+                  key={sch.id}
+                  className={`p-4 rounded-xl border transition-colors ${
+                    isLiveNow
+                      ? 'bg-emerald-950/30 border-emerald-500/60'
+                      : sch.enabled
+                      ? 'bg-slate-900/75 border-slate-700/80'
+                      : 'bg-slate-950/60 border-slate-800 opacity-85'
+                  }`}
+                >
+                  <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                    {/* Left: ON/OFF Switch + Name + Range + Slides summary */}
+                    <div className="flex items-start gap-3.5 min-w-0">
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={sch.enabled}
+                        aria-label={
+                          sch.enabled
+                            ? `Wyłącz harmonogram ${sch.name}`
+                            : `Włącz harmonogram ${sch.name}`
+                        }
+                        title={
+                          sch.enabled
+                            ? 'Wyłącz harmonogram (pozostanie zapisany do późniejszego użycia)'
+                            : 'Włącz harmonogram'
+                        }
+                        onClick={() => handleToggleSpecialScheduleEnabled(sch.id)}
+                        className={`mt-0.5 relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors ${
+                          sch.enabled
+                            ? 'bg-emerald-500 border-emerald-400'
+                            : 'bg-slate-800 border-slate-600'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+                            sch.enabled ? 'translate-x-6' : 'translate-x-1'
+                          }`}
+                        />
+                      </button>
+
+                      <div className="min-w-0 space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-bold text-sm text-white truncate max-w-xs sm:max-w-md">
+                            {sch.name}
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded text-[11px] font-semibold ${
+                              isLiveNow
+                                ? 'bg-emerald-500/20 border border-emerald-500/50 text-emerald-300'
+                                : spStatus === 'active'
+                                ? 'bg-amber-500/20 border border-amber-500/50 text-amber-300'
+                                : spStatus === 'scheduled'
+                                ? 'bg-sky-950/70 border border-sky-700/70 text-sky-300'
+                                : spStatus === 'expired'
+                                ? 'bg-amber-950/70 border border-amber-700/70 text-amber-300'
+                                : 'bg-slate-800 border border-slate-700 text-slate-400'
+                            }`}
+                          >
+                            {isLiveNow
+                              ? 'Aktywny teraz (Priorytet)'
+                              : spStatus === 'active'
+                              ? 'W godzinach (dodaj slajdy / wyższy priorytet aktywny)'
+                              : spStatus === 'scheduled'
+                              ? 'Zaplanowany'
+                              : spStatus === 'expired'
+                              ? 'Zakończony'
+                              : 'Wyłączony (zapisany)'}
+                          </span>
+                          {sch.enabled && (sch.slides || []).length === 0 && (
+                            <span className="px-2 py-0.5 rounded bg-rose-950/70 border border-rose-700/70 text-rose-300 text-[11px] font-medium">
+                              Brak slajdów
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-300 font-mono tabular-nums">
+                          <span>
+                            Od: <strong className="text-amber-300">{sch.startAt.replace('T', ' ')}</strong>
+                          </span>
+                          <span aria-hidden="true">→</span>
+                          <span>
+                            Do: <strong className="text-amber-300">{sch.endAt.replace('T', ' ')}</strong>
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-slate-400">
+                          <span>{modeLabel}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            Slajdów w harmonogramie:{' '}
+                            <strong className="text-slate-200">{(sch.slides || []).length}</strong>
+                            {spTotalSec > 0 ? ` (${formatDurationSeconds(spTotalSec)})` : ''}
+                          </span>
+                          {(sch.slides || []).length > 0 && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="truncate max-w-md text-slate-300">
+                                {(sch.slides || []).map((s) => s.title).join(', ')}
+                              </span>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Right: Quick reuse / order / edit / delete */}
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      {(spStatus === 'expired' || !sch.enabled) && (
+                        <button
+                          type="button"
+                          onClick={() => handleReuseSpecialToday(sch)}
+                          title="Ustaw datę na dzisiejszy dzień (zachowując godziny) i włącz harmonogram"
+                          className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-emerald-950/60 border border-slate-700 hover:border-emerald-600/70 text-[11px] font-medium text-emerald-300 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                        >
+                          <Calendar className="w-3.5 h-3.5" />
+                          <span>Użyj dziś (te same godz.)</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => openEditSpecialSchedule(sch)}
+                        className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-100 flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                      >
+                        <Edit3 className="w-3.5 h-3.5 text-amber-400" />
+                        <span>Edytuj i slajdy</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={idx === 0}
+                        onClick={() => handleMoveSpecialSchedule(idx, -1)}
+                        title="Wyższy priorytet (przesuń w górę)"
+                        className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 disabled:opacity-30 cursor-pointer"
+                      >
+                        <ArrowUp className="w-3.5 h-3.5" />
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={idx >= specialSchedulesList.length - 1}
+                        onClick={() => handleMoveSpecialSchedule(idx, 1)}
+                        title="Niższy priorytet (przesuń w dół)"
+                        className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 disabled:opacity-30 cursor-pointer"
+                      >
+                        <ArrowDown className="w-3.5 h-3.5" />
+                      </button>
+
+                      {confirmDeleteSpecialId === sch.id ? (
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteSpecialSchedule(sch.id)}
+                            className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-semibold cursor-pointer"
+                          >
+                            Usuń
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteSpecialId(null)}
+                            className="p-1 rounded bg-slate-800 text-slate-300 cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteSpecialId(sch.id)}
+                          title="Usuń harmonogram na stałe"
+                          className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-950 border border-slate-700 hover:border-rose-800 text-slate-400 hover:text-rose-300 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
 
       {/* Main 2-Column Workspace: Left Creator + Right Playlist Queue */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
@@ -2303,7 +2919,7 @@ export const TvShowView: React.FC<TvShowViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs tabular-nums">
-            {!slideshow.enabled || slideshow.displayMode === 'bells_only' ? (
+            {!slideshow.enabled ? (
               <span className="text-slate-400 font-medium">
                 Pokaz wyłączony — na TV wyświetla się wyłącznie ekran dzwonków
               </span>
@@ -2312,6 +2928,20 @@ export const TvShowView: React.FC<TvShowViewProps> = ({
                 Tryb przypiętego slajdu · {playlistPreviewData.display.items.length}{' '}
                 {playlistPreviewData.display.items.length === 1 ? 'ekran' : 'ekranów'} (
                 {formatDurationSeconds(playlistPreviewData.display.totalLoopSeconds)})
+              </span>
+            ) : playlistPreviewData.display.activeSpecialSchedule ? (
+              <span className="text-emerald-300 font-semibold flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  Harmonogram priorytetowy „{playlistPreviewData.display.activeSpecialSchedule.name}” ·{' '}
+                  {playlistPreviewData.display.items.length}{' '}
+                  {playlistPreviewData.display.items.length === 1 ? 'ekran' : 'ekranów'} (
+                  {formatDurationSeconds(playlistPreviewData.display.totalLoopSeconds)})
+                </span>
+              </span>
+            ) : slideshow.displayMode === 'bells_only' ? (
+              <span className="text-slate-400 font-medium">
+                Tryb tylko dzwonków — na TV wyświetla się wyłącznie ekran dzwonków
               </span>
             ) : playlistPreviewData.isPausedByOffHours ? (
               <span className="text-indigo-300 font-semibold flex items-center gap-1.5">
@@ -2936,6 +3566,653 @@ export const TvShowView: React.FC<TvShowViewProps> = ({
                 </div>
               )}
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Priority Special Schedule Create / Edit Modal */}
+      {editingSpecial && (
+        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+          <div className="w-full max-w-4xl max-h-[92dvh] overflow-y-auto bg-slate-900 border border-slate-700 rounded-xl p-5 shadow-2xl space-y-5 text-xs">
+            <div className="flex items-center justify-between gap-3 pb-3 border-b border-slate-800">
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />
+                <h3 className="text-sm font-bold text-white">
+                  {specialSchedulesList.some((s) => s.id === editingSpecial.id)
+                    ? `Edycja harmonogramu specjalnego: ${editingSpecial.name}`
+                    : 'Nowy harmonogram priorytetowy / specjalny'}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingSpecial(null)}
+                className="p-1 text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {specialModalError && (
+              <div className="p-3 rounded-lg bg-rose-950/60 border border-rose-800/80 text-xs text-rose-200 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <span>{specialModalError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleSaveSpecialSchedule} className="space-y-5">
+              {/* Schedule Metadata & Window */}
+              <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800 space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                  <div className="sm:col-span-7">
+                    <label className="block text-slate-300 font-medium mb-1">
+                      Nazwa harmonogramu specjalnego *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      maxLength={120}
+                      value={editingSpecial.name}
+                      onChange={(e) =>
+                        setEditingSpecial({ ...editingSpecial, name: e.target.value })
+                      }
+                      placeholder="np. Dzień wywiadówek — grudzień"
+                      className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-slate-100 focus:outline-none focus:border-amber-400"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-5">
+                    <label className="block text-slate-300 font-medium mb-1">
+                      Tryb ekranu w trakcie harmonogramu
+                    </label>
+                    <select
+                      value={editingSpecial.displayMode || 'slides_with_bar'}
+                      onChange={(e) =>
+                        setEditingSpecial({
+                          ...editingSpecial,
+                          displayMode: e.target.value as Exclude<TvDisplayMode, 'bells_only'>,
+                        })
+                      }
+                      className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-slate-100 focus:outline-none focus:border-amber-400"
+                    >
+                      <option value="slides_with_bar">Ciągły pokaz slajdów + pasek zegara</option>
+                      <option value="slides_only">Tylko slajdy (pełny ekran)</option>
+                      <option value="interleaved">Naprzemiennie (Dzwonki ↔ Slajdy)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                  <div className="sm:col-span-4">
+                    <label className="block text-slate-300 font-medium mb-1">
+                      Aktywny od (data i godzina) *
+                    </label>
+                    <input
+                      type="datetime-local"
+                      required
+                      value={editingSpecial.startAt}
+                      onChange={(e) =>
+                        setEditingSpecial({ ...editingSpecial, startAt: e.target.value })
+                      }
+                      className="w-full px-2.5 py-2 bg-slate-900 border border-slate-700 rounded-lg text-amber-200 font-mono text-[11px] focus:outline-none focus:border-amber-400"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-4">
+                    <label className="block text-slate-300 font-medium mb-1">
+                      Aktywny do (data i godzina) *
+                    </label>
+                    <input
+                      type="datetime-local"
+                      required
+                      value={editingSpecial.endAt}
+                      onChange={(e) =>
+                        setEditingSpecial({ ...editingSpecial, endAt: e.target.value })
+                      }
+                      className="w-full px-2.5 py-2 bg-slate-900 border border-slate-700 rounded-lg text-amber-200 font-mono text-[11px] focus:outline-none focus:border-amber-400"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-4 flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-slate-900 border border-slate-700">
+                    <span className="text-slate-200 font-semibold">Harmonogram włączony</span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={editingSpecial.enabled}
+                      onClick={() =>
+                        setEditingSpecial({
+                          ...editingSpecial,
+                          enabled: !editingSpecial.enabled,
+                        })
+                      }
+                      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors ${
+                        editingSpecial.enabled
+                          ? 'bg-emerald-500 border-emerald-400'
+                          : 'bg-slate-800 border-slate-600'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+                          editingSpecial.enabled ? 'translate-x-6' : 'translate-x-1'
+                        }`}
+                      />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Quick time presets for special schedules */}
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <span className="text-slate-400 mr-1">Szybkie ustawienie czasu:</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const today = formatLocalDateTimeInput(new Date()).slice(0, 10);
+                      setEditingSpecial({
+                        ...editingSpecial,
+                        startAt: `${today}T16:00`,
+                        endAt: `${today}T19:00`,
+                      });
+                    }}
+                    className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-mono cursor-pointer"
+                  >
+                    Dziś 16:00–19:00
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const today = formatLocalDateTimeInput(new Date()).slice(0, 10);
+                      setEditingSpecial({
+                        ...editingSpecial,
+                        startAt: `${today}T16:30`,
+                        endAt: `${today}T19:30`,
+                      });
+                    }}
+                    className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-mono cursor-pointer"
+                  >
+                    Dziś 16:30–19:30
+                  </button>
+                  {[2, 3, 4].map((hrs) => (
+                    <button
+                      key={hrs}
+                      type="button"
+                      onClick={() => {
+                        const base = editingSpecial.startAt
+                          ? new Date(editingSpecial.startAt)
+                          : new Date();
+                        const valid = Number.isNaN(base.getTime()) ? new Date() : base;
+                        setEditingSpecial({
+                          ...editingSpecial,
+                          startAt: formatLocalDateTimeInput(valid),
+                          endAt: formatLocalDateTimeInput(
+                            new Date(valid.getTime() + hrs * 3600 * 1000)
+                          ),
+                        });
+                      }}
+                      className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-mono cursor-pointer"
+                    >
+                      +{hrs}h od startu
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const shifted = shiftScheduleTimesToToday(
+                        editingSpecial.startAt,
+                        editingSpecial.endAt
+                      );
+                      setEditingSpecial({
+                        ...editingSpecial,
+                        ...shifted,
+                      });
+                    }}
+                    className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-emerald-300 cursor-pointer"
+                  >
+                    Przenieś na dziś (zachowaj godz.)
+                  </button>
+                </div>
+              </div>
+
+              {/* Dedicated Slides Manager inside Special Schedule */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+                {/* Left: Add slide into this schedule */}
+                <div className="lg:col-span-5 p-4 rounded-xl bg-slate-950/70 border border-slate-800 space-y-3">
+                  <div className="font-bold text-slate-200 uppercase tracking-wider flex items-center gap-1.5">
+                    <Plus className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Dodaj slajd do tego harmonogramu</span>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-2 gap-1 p-1 rounded-lg bg-slate-900 border border-slate-700/80 text-[11px]">
+                    {(
+                      [
+                        { id: 'file', label: 'Zdjęcie / PDF' },
+                        { id: 'url', label: 'Adres URL' },
+                        { id: 'announcement', label: 'Komunikat' },
+                        { id: 'copy', label: 'Ze zwykłych slajdów' },
+                      ] as const
+                    ).map((tab) => (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => {
+                          setSpecialAddTab(tab.id);
+                          setSpecialModalError(null);
+                        }}
+                        className={`py-1.5 px-2 rounded font-medium cursor-pointer transition-colors ${
+                          specialAddTab === tab.id
+                            ? 'bg-amber-400 text-slate-950 font-semibold'
+                            : 'text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {specialAddTab === 'copy' ? (
+                    <div className="space-y-2.5">
+                      <label className="block text-slate-300 font-medium">
+                        Wybierz slajd z głównej kolejki pokazu TV
+                      </label>
+                      <select
+                        value={spCopySourceId}
+                        onChange={(e) => setSpCopySourceId(e.target.value)}
+                        className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-slate-100"
+                      >
+                        <option value="">-- Wybierz istniejący slajd --</option>
+                        {slideshow.slides.map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {s.title} ({s.type === 'pdf' ? `PDF ${s.pageCount || 1} str.` : s.type})
+                          </option>
+                        ))}
+                      </select>
+                      {slideshow.slides.length === 0 && (
+                        <p className="text-[11px] text-slate-400">
+                          Brak slajdów w głównej kolejce — dodaj nowe zdjęcie, PDF, URL lub komunikat w sąsiednich zakładkach.
+                        </p>
+                      )}
+                    </div>
+                  ) : (
+                    <>
+                      {specialAddTab === 'file' && (
+                        <div className="space-y-2.5">
+                          <label className="flex flex-col items-center justify-center gap-1.5 p-3 rounded-lg border border-dashed border-slate-600 bg-slate-900/70 hover:border-amber-400/70 cursor-pointer text-center">
+                            <Upload className="w-4 h-4 text-amber-400" />
+                            <span className="text-slate-200 font-medium break-all">
+                              {spSelectedFile
+                                ? spSelectedFile.name
+                                : 'Wybierz zdjęcie lub plik PDF'}
+                            </span>
+                            <input
+                              ref={spFileInputRef}
+                              type="file"
+                              accept=".jpg,.jpeg,.png,.webp,.gif,.pdf,application/pdf,image/*"
+                              onChange={(e) =>
+                                void handleSpecialFileSelected(e.target.files?.[0] || null)
+                              }
+                              className="hidden"
+                            />
+                          </label>
+                          {spSelectedFile &&
+                            (spSelectedFile.type === 'application/pdf' ||
+                              spSelectedFile.name.toLowerCase().endsWith('.pdf')) && (
+                              <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-sky-950/40 border border-sky-700/60 text-sky-200 text-[11px]">
+                                <span>
+                                  {spIsAnalyzing ? 'Liczenie stron...' : `Stron PDF: ${spPdfPages}`}
+                                </span>
+                                <NumericDurationInput
+                                  min={1}
+                                  max={500}
+                                  fallback={1}
+                                  value={spPdfPages}
+                                  onChangeValue={setSpPdfPages}
+                                  className="w-16 px-2 py-0.5 bg-slate-950 border border-slate-700 rounded text-slate-100 font-mono"
+                                />
+                              </div>
+                            )}
+                          <div>
+                            <label className="block text-slate-400 mb-1">Dopasowanie</label>
+                            <select
+                              value={spSlideFitMode}
+                              onChange={(e) =>
+                                setSpSlideFitMode(e.target.value as TvSlideFitMode)
+                              }
+                              className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-slate-100"
+                            >
+                              <option value="contain">Dopasuj do ekranu (bez przycinania)</option>
+                              <option value="cover">Wypełnij cały ekran (cover)</option>
+                            </select>
+                          </div>
+                        </div>
+                      )}
+
+                      {specialAddTab === 'url' && (
+                        <div>
+                          <label className="block text-slate-300 font-medium mb-1">Adres URL *</label>
+                          <input
+                            type="url"
+                            value={spUrlInput}
+                            onChange={(e) => setSpUrlInput(e.target.value)}
+                            placeholder="https://twojaszkola.pl/wywiadowki"
+                            className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-amber-200 font-mono"
+                          />
+                        </div>
+                      )}
+
+                      {specialAddTab === 'announcement' && (
+                        <div className="space-y-2.5">
+                          <div>
+                            <label className="block text-slate-300 font-medium mb-1">
+                              Nagłówek komunikatu *
+                            </label>
+                            <input
+                              type="text"
+                              maxLength={160}
+                              value={spTextTitle}
+                              onChange={(e) => setSpTextTitle(e.target.value)}
+                              placeholder="np. Konsultacje z wychowawcami"
+                              className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-slate-100"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-slate-300 font-medium mb-1">
+                              Treść ogłoszenia
+                            </label>
+                            <textarea
+                              rows={3}
+                              maxLength={1200}
+                              value={spTextBody}
+                              onChange={(e) => setSpTextBody(e.target.value)}
+                              placeholder="np. Klasa 1A — sala 12&#10;Klasa 1B — sala 14"
+                              className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-slate-100"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-slate-400 mb-1">Styl wizualny</label>
+                            <select
+                              value={spTextTheme}
+                              onChange={(e) =>
+                                setSpTextTheme(e.target.value as TvAnnouncementTheme)
+                              }
+                              className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-slate-100"
+                            >
+                              {ANNOUNCEMENT_THEMES.map((t) => (
+                                <option key={t.id} value={t.id}>
+                                  {t.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-3 gap-2">
+                        <div className="col-span-2">
+                          <label className="block text-slate-400 mb-1">Nazwa slajdu</label>
+                          <input
+                            type="text"
+                            maxLength={140}
+                            value={spSlideTitle}
+                            onChange={(e) => setSpSlideTitle(e.target.value)}
+                            placeholder="np. Przydział sal"
+                            className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-slate-100"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-slate-400 mb-1">Czas (s)</label>
+                          <NumericDurationInput
+                            min={2}
+                            max={3600}
+                            fallback={12}
+                            value={spSlideDuration}
+                            onChangeValue={setSpSlideDuration}
+                            className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-amber-300 font-mono tabular-nums"
+                          />
+                        </div>
+                      </div>
+                    </>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={spIsUploading || spIsAnalyzing}
+                    onClick={() => void handleAddSlideToDraftSpecial()}
+                    className="w-full py-2 px-3 rounded-lg bg-slate-800 hover:bg-amber-400 hover:text-slate-950 border border-slate-600 text-amber-300 font-semibold transition-colors cursor-pointer flex items-center justify-center gap-1.5 disabled:opacity-50"
+                  >
+                    {spIsUploading ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Przesyłanie...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Dodaj do harmonogramu</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                {/* Right: Slide queue inside this Special Schedule */}
+                <div className="lg:col-span-7 p-4 rounded-xl bg-slate-950/70 border border-slate-800 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-slate-200 uppercase tracking-wider">
+                      Slajdy w harmonogramie ({editingSpecial.slides.length})
+                    </span>
+                    {editingSpecial.slides.length > 0 && (
+                      <span className="text-[11px] font-mono text-amber-300 tabular-nums">
+                        Pętla:{' '}
+                        {formatDurationSeconds(
+                          editingSpecial.slides
+                            .filter((s) => s.enabled)
+                            .reduce((acc, s) => acc + getSlideTotalDuration(s), 0)
+                        )}
+                      </span>
+                    )}
+                  </div>
+
+                  {editingSpecial.slides.length === 0 ? (
+                    <div className="p-6 rounded-lg bg-slate-900/60 border border-dashed border-slate-700 text-center text-slate-400">
+                      Dodaj przynajmniej jeden slajd po lewej stronie (zdjęcie, PDF, URL, komunikat lub kopię ze zwykłej kolejki).
+                    </div>
+                  ) : (
+                    <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+                      {editingSpecial.slides.map((sl, sIdx) => (
+                        <div
+                          key={sl.id}
+                          className={`p-2.5 rounded-lg border flex flex-wrap items-center justify-between gap-2.5 ${
+                            sl.enabled
+                              ? 'bg-slate-900/80 border-slate-700/80'
+                              : 'bg-slate-950/70 border-slate-800 opacity-70'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                            <div className="w-12 h-9 rounded bg-slate-950 border border-slate-700 overflow-hidden flex items-center justify-center shrink-0">
+                              {sl.type === 'image' && sl.mediaUrl ? (
+                                <img
+                                  src={sl.mediaUrl}
+                                  alt={sl.title}
+                                  referrerPolicy="no-referrer"
+                                  className="w-full h-full object-cover"
+                                />
+                              ) : sl.type === 'pdf' ? (
+                                <FileText className="w-4 h-4 text-sky-400" />
+                              ) : sl.type === 'url' ? (
+                                <Globe className="w-4 h-4 text-emerald-400" />
+                              ) : (
+                                <Megaphone className="w-4 h-4 text-amber-400" />
+                              )}
+                            </div>
+
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <input
+                                type="text"
+                                maxLength={140}
+                                value={sl.title}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setEditingSpecial((prev) =>
+                                    prev
+                                      ? {
+                                          ...prev,
+                                          slides: prev.slides.map((item) =>
+                                            item.id === sl.id ? { ...item, title: val } : item
+                                          ),
+                                        }
+                                      : prev
+                                  );
+                                }}
+                                className="w-full px-2 py-1 bg-slate-950 border border-slate-800 rounded text-slate-100 font-semibold text-xs focus:outline-none focus:border-amber-400"
+                              />
+                              <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-400">
+                                <span>
+                                  {sl.type === 'pdf'
+                                    ? `PDF (${sl.pageCount || 1} str.)`
+                                    : sl.type === 'image'
+                                    ? 'Obraz'
+                                    : sl.type === 'url'
+                                    ? 'URL'
+                                    : 'Komunikat'}
+                                </span>
+                                <span>· Czas (s):</span>
+                                <NumericDurationInput
+                                  min={2}
+                                  max={3600}
+                                  fallback={10}
+                                  value={sl.durationSeconds}
+                                  onChangeValue={(val) => {
+                                    setEditingSpecial((prev) =>
+                                      prev
+                                        ? {
+                                            ...prev,
+                                            slides: prev.slides.map((item) =>
+                                              item.id === sl.id
+                                                ? { ...item, durationSeconds: val }
+                                                : item
+                                            ),
+                                          }
+                                        : prev
+                                    );
+                                  }}
+                                  className="w-16 px-1.5 py-0.5 bg-slate-950 border border-slate-700 rounded text-amber-300 font-mono"
+                                />
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setEditingSpecial((prev) =>
+                                  prev
+                                    ? {
+                                        ...prev,
+                                        slides: prev.slides.map((item) =>
+                                          item.id === sl.id
+                                            ? { ...item, enabled: !item.enabled }
+                                            : item
+                                        ),
+                                      }
+                                    : prev
+                                )
+                              }
+                              className={`px-2 py-1 rounded border text-[10px] font-semibold cursor-pointer ${
+                                sl.enabled
+                                  ? 'bg-emerald-950/60 border-emerald-700/70 text-emerald-300'
+                                  : 'bg-slate-800 border-slate-700 text-slate-400'
+                              }`}
+                            >
+                              {sl.enabled ? 'Wł.' : 'Wył.'}
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPreviewSlide(sl);
+                                setPreviewPdfPage(1);
+                              }}
+                              title="Podgląd slajdu"
+                              className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={sIdx === 0}
+                              onClick={() =>
+                                setEditingSpecial((prev) => {
+                                  if (!prev || sIdx <= 0) return prev;
+                                  const copy = [...prev.slides];
+                                  const [mv] = copy.splice(sIdx, 1);
+                                  copy.splice(sIdx - 1, 0, mv);
+                                  return { ...prev, slides: copy };
+                                })
+                              }
+                              className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 disabled:opacity-30 cursor-pointer"
+                            >
+                              <ArrowUp className="w-3.5 h-3.5" />
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={sIdx >= editingSpecial.slides.length - 1}
+                              onClick={() =>
+                                setEditingSpecial((prev) => {
+                                  if (!prev || sIdx >= prev.slides.length - 1) return prev;
+                                  const copy = [...prev.slides];
+                                  const [mv] = copy.splice(sIdx, 1);
+                                  copy.splice(sIdx + 1, 0, mv);
+                                  return { ...prev, slides: copy };
+                                })
+                              }
+                              className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 disabled:opacity-30 cursor-pointer"
+                            >
+                              <ArrowDown className="w-3.5 h-3.5" />
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setEditingSpecial((prev) =>
+                                  prev
+                                    ? {
+                                        ...prev,
+                                        slides: prev.slides.filter((item) => item.id !== sl.id),
+                                      }
+                                    : prev
+                                )
+                              }
+                              title="Usuń z harmonogramu"
+                              className="p-1.5 rounded bg-slate-800 hover:bg-rose-950 text-slate-400 hover:text-rose-300 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-3 border-t border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setEditingSpecial(null)}
+                  className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
+                >
+                  Anuluj
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSaving || spIsUploading}
+                  className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 font-semibold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>Zapisz harmonogram specjalny</span>
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

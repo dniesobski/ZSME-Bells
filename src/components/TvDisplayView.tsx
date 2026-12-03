@@ -17,6 +17,7 @@ import {
   Pause,
   Play,
   Pin,
+  Sparkles,
   Wind,
 } from 'lucide-react';
 import {
@@ -220,6 +221,11 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({
         ? tvData.tvSlideshow.slides
         : Array.isArray(config.tvSlideshow?.slides)
         ? config.tvSlideshow.slides
+        : [],
+      specialSchedules: Array.isArray(tvData?.tvSlideshow?.specialSchedules)
+        ? tvData.tvSlideshow.specialSchedules
+        : Array.isArray(config.tvSlideshow?.specialSchedules)
+        ? config.tvSlideshow.specialSchedules
         : [],
     }),
     [config.tvSlideshow, tvData?.tvSlideshow]
@@ -481,6 +487,8 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({
     const activeSlide: TvSlideItem = currentVirtualItem.slide;
     const showClockBar = playlist.isOffHours
       ? playlist.offHoursShowClockBar !== false
+      : playlist.activeSpecialSchedule
+      ? tvSlideshow.showClockBarOnSlides && playlist.activeSpecialSchedule.displayMode !== 'slides_only'
       : tvSlideshow.showClockBarOnSlides && tvSlideshow.displayMode !== 'slides_only';
     const showSlideTitleBadge =
       typeof tvSlideshow.showSlideTitle === 'boolean'
@@ -741,11 +749,18 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({
               {playlist.pinnedActive && (
                 <Pin className="w-3.5 h-3.5 shrink-0" style={{ color: tvCfg.accentColor }} />
               )}
+              {playlist.activeSpecialSchedule && !playlist.pinnedActive && (
+                <Sparkles className="w-3.5 h-3.5 shrink-0" style={{ color: tvCfg.accentColor }} />
+              )}
               {playlist.isOffHours && (
                 <Moon className="w-3.5 h-3.5 shrink-0" style={{ color: tvCfg.accentColor }} />
               )}
-              <span className="font-sans font-semibold max-w-[200px] sm:max-w-xs truncate">
-                {playlist.isOffHours ? `Poza harmonogramem · ${activeSlide.title}` : activeSlide.title}
+              <span className="font-sans font-semibold max-w-[240px] sm:max-w-sm truncate">
+                {playlist.isOffHours
+                  ? `Poza harmonogramem · ${activeSlide.title}`
+                  : playlist.activeSpecialSchedule
+                  ? `${playlist.activeSpecialSchedule.name} · ${activeSlide.title}`
+                  : activeSlide.title}
               </span>
               {activeSlide.type === 'pdf' && (currentVirtualItem.totalPages || 1) > 1 && (
                 <span style={{ color: tvCfg.accentColor }}>
