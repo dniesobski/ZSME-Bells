@@ -15,9 +15,15 @@ import {
   Save,
   Check,
   AlertTriangle,
+  Folder,
+  FolderPlus,
+  Pencil,
+  Scissors,
+  X,
 } from 'lucide-react';
 import {
   AppConfig,
+  BellFolder,
   BellRandomizerConfig,
   RemoteBellScanResult,
   SoundTrack,
@@ -40,6 +46,10 @@ interface SoundsViewProps {
     musicalKey: string;
     base64Data: string;
     filename: string;
+    folderId?: string | null;
+    trimStartSeconds?: number | null;
+    trimEndSeconds?: number | null;
+    fadeOut?: boolean;
   }) => Promise<void>;
   onDeleteCustomSound: (id: string) => Promise<void>;
   onUpdateDefaultSounds: (updates: {
@@ -96,9 +106,47 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
   const [uploadName, setUploadName] = useState('');
   const [uploadDesc, setUploadDesc] = useState('');
   const [uploadKey, setUploadKey] = useState('Dźwięk własny');
-  const [fileData, setFileData] = useState<{ base64: string; name: string } | null>(null);
+  const [uploadFolderId, setUploadFolderId] = useState<string>('');
+  const [fileData, setFileData] = useState<{ base64: string; name: string; sizeBytes: number } | null>(null);
   const [isUploading, setIsUploading] = useState(false);
-  const [uploadMsg, setUploadMsg] = useState<string | null>(null);
+  const [uploadMsg, setUploadMsg] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
+  const uploadFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Audio upload trimmer state
+  const [trimTotalDuration, setTrimTotalDuration] = useState<number>(0);
+  const [trimStart, setTrimStart] = useState<number>(0);
+  const [trimEnd, setTrimEnd] = useState<number>(0);
+  const [trimFadeOut, setTrimFadeOut] = useState<boolean>(false);
+  const [waveformPeaks, setWaveformPeaks] = useState<number[]>([]);
+  const [isDecodingAudio, setIsDecodingAudio] = useState<boolean>(false);
+  const [trimDecodeNote, setTrimDecodeNote] = useState<string | null>(null);
+  const [isPreviewingTrim, setIsPreviewingTrim] = useState<boolean>(false);
+  const [trimPlayheadSec, setTrimPlayheadSec] = useState<number | null>(null);
+  const decodedAudioBufferRef = useRef<AudioBuffer | null>(null);
+  const trimAudioCtxRef = useRef<AudioContext | null>(null);
+  const trimSourceNodeRef = useRef<AudioBufferSourceNode | null>(null);
+  const trimRafRef = useRef<number | null>(null);
+
+  // Bell folders state
+  const bellFolders: BellFolder[] = useMemo(
+    () => (Array.isArray(config.bellFolders) ? config.bellFolders : []),
+    [config.bellFolders]
+  );
+  const [activeFolderFilter, setActiveFolderFilter] = useState<string>('__all__');
+  const [showNewFolderForm, setShowNewFolderForm] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [newFolderDesc, setNewFolderDesc] = useState('');
+  const [isCreatingFolder, setIsCreatingFolder] = useState(false);
+  const [editingFolderId, setEditingFolderId] = useState<string | null>(null);
+  const [editingFolderName, setEditingFolderName] = useState('');
+  const [editingFolderDesc, setEditingFolderDesc] = useState('');
+  const [isSavingFolder, setIsSavingFolder] = useState(false);
+  const [confirmDeleteFolderId, setConfirmDeleteFolderId] = useState<string | null>(null);
+  const [deleteFolderSoundsToo, setDeleteFolderSoundsToo] = useState(false);
+  const [isDeletingFolder, setIsDeletingFolder] = useState(false);
+  const [movingSoundId, setMovingSoundId] = useState<string | null>(null);
+  const [folderMsg, setFolderMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [remoteTargetFolderId, setRemoteTargetFolderId] = useState<string>('');
 
   // Remote directory browser & sync state
   const [remoteUrl, setRemoteUrl] = useState<string>(
@@ -125,6 +173,7 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
   const [randomizer, setRandomizer] = useState<BellRandomizerConfig>(() => ({
     ...DEFAULT_BELL_RANDOMIZER_CONFIG,
     ...(config.bellRandomizer || {}),
+    sourceFolderId: config.bellRandomizer?.sourceFolderId ?? null,
     noRepeatWeeks:
       typeof config.bellRandomizer?.noRepeatWeeks === 'number'
         ? config.bellRandomizer.noRepeatWeeks
@@ -157,6 +206,7 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
     setRandomizer({
       ...DEFAULT_BELL_RANDOMIZER_CONFIG,
       ...(config.bellRandomizer || {}),
+      sourceFolderId: config.bellRandomizer?.sourceFolderId ?? null,
       noRepeatWeeks:
         typeof config.bellRandomizer?.noRepeatWeeks === 'number'
           ? config.bellRandomizer.noRepeatWeeks
@@ -170,8 +220,31 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
     });
   }, [config.bellRandomizer]);
 
+  const stopTrimPreview = () => {
+    if (trimRafRef.current !== null) {
+      cancelAnimationFrame(trimRafRef.current);
+      trimRafRef.current = null;
+    }
+    if (trimSourceNodeRef.current) {
+      try {
+        trimSourceNodeRef.current.onended = null;
+        trimSourceNodeRef.current.stop();
+      } catch {}
+      trimSourceNodeRef.current = null;
+    }
+    if (trimAudioCtxRef.current) {
+      try {
+        trimAudioCtxRef.current.close();
+      } catch {}
+      trimAudioCtxRef.current = null;
+    }
+    setIsPreviewingTrim(false);
+    setTrimPlayheadSec(null);
+  };
+
   useEffect(() => {
     return () => {
+      stopTrimPreview();
       if (remoteAudioRef.current) {
         remoteAudioRef.current.pause();
         remoteAudioRef.current = null;
@@ -185,6 +258,43 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
 
   const presets = sounds.filter((s) => s.category === 'preset');
   const custom = sounds.filter((s) => s.category === 'custom');
+
+  const folderById = useMemo(() => {
+    const map = new Map<string, BellFolder>();
+    for (const f of bellFolders) map.set(f.id, f);
+    return map;
+  }, [bellFolders]);
+
+  const folderCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    let uncategorized = 0;
+    for (const s of custom) {
+      if (s.folderId && folderById.has(s.folderId)) {
+        counts.set(s.folderId, (counts.get(s.folderId) || 0) + 1);
+      } else {
+        uncategorized++;
+      }
+    }
+    return { counts, uncategorized };
+  }, [custom, folderById]);
+
+  const filteredCustomSounds = useMemo(() => {
+    if (activeFolderFilter === '__all__') return custom;
+    if (activeFolderFilter === '__uncategorized__') {
+      return custom.filter((s) => !s.folderId || !folderById.has(s.folderId));
+    }
+    return custom.filter((s) => s.folderId === activeFolderFilter);
+  }, [custom, activeFolderFilter, folderById]);
+
+  useEffect(() => {
+    if (
+      activeFolderFilter !== '__all__' &&
+      activeFolderFilter !== '__uncategorized__' &&
+      !folderById.has(activeFolderFilter)
+    ) {
+      setActiveFolderFilter('__all__');
+    }
+  }, [activeFolderFilter, folderById]);
 
   const stopRemotePreview = () => {
     if (remoteAudioRef.current) {
@@ -343,6 +453,7 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
         body: JSON.stringify({
           directoryUrl: scanResult.directoryUrl,
           files: filesToDownload,
+          folderId: remoteTargetFolderId || null,
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -381,6 +492,7 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
         body: JSON.stringify({
           directoryUrl: remoteUrl.trim(),
           removeStale: removeStaleOnSync,
+          ...(remoteTargetFolderId ? { folderId: remoteTargetFolderId } : {}),
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -412,47 +524,328 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
     }
   };
 
-  // Upload handlers
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Bell Folder CRUD handlers
+  const handleCreateFolder = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const trimmedName = newFolderName.trim();
+    if (!trimmedName) return;
+    setIsCreatingFolder(true);
+    setFolderMsg(null);
+    try {
+      const res = await apiFetch('/api/sounds/folders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: trimmedName,
+          description: newFolderDesc.trim(),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        throw new Error(data?.error || 'Nie udało się utworzyć katalogu.');
+      }
+      setNewFolderName('');
+      setNewFolderDesc('');
+      setShowNewFolderForm(false);
+      if (data.folder?.id) {
+        setUploadFolderId(data.folder.id);
+        setActiveFolderFilter(data.folder.id);
+      }
+      await onRefreshSounds();
+      setFolderMsg({
+        type: 'success',
+        text: `Utworzono katalog „${trimmedName}”.`,
+      });
+    } catch (err: any) {
+      setFolderMsg({
+        type: 'error',
+        text: err?.message || 'Błąd tworzenia katalogu.',
+      });
+    } finally {
+      setIsCreatingFolder(false);
+    }
+  };
+
+  const handleSaveEditedFolder = async (folderId: string) => {
+    const trimmedName = editingFolderName.trim();
+    if (!trimmedName) return;
+    setIsSavingFolder(true);
+    setFolderMsg(null);
+    try {
+      const res = await apiFetch(`/api/sounds/folders/${encodeURIComponent(folderId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: trimmedName,
+          description: editingFolderDesc.trim(),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        throw new Error(data?.error || 'Nie udało się zaktualizować katalogu.');
+      }
+      setEditingFolderId(null);
+      await onRefreshSounds();
+      setFolderMsg({
+        type: 'success',
+        text: `Zaktualizowano nazwę katalogu na „${trimmedName}”.`,
+      });
+    } catch (err: any) {
+      setFolderMsg({
+        type: 'error',
+        text: err?.message || 'Błąd edycji katalogu.',
+      });
+    } finally {
+      setIsSavingFolder(false);
+    }
+  };
+
+  const handleConfirmDeleteFolder = async (folderId: string) => {
+    setIsDeletingFolder(true);
+    setFolderMsg(null);
+    try {
+      const res = await apiFetch(`/api/sounds/folders/${encodeURIComponent(folderId)}`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ deleteSounds: deleteFolderSoundsToo }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        throw new Error(data?.error || 'Nie udało się usunąć katalogu.');
+      }
+      setConfirmDeleteFolderId(null);
+      setDeleteFolderSoundsToo(false);
+      if (uploadFolderId === folderId) setUploadFolderId('');
+      if (activeFolderFilter === folderId) setActiveFolderFilter('__all__');
+      await onRefreshSounds();
+      setFolderMsg({
+        type: 'success',
+        text: deleteFolderSoundsToo
+          ? `Usunięto katalog oraz ${data.affectedCount || 0} przypisanych plików.`
+          : `Usunięto katalog (przeniesiono ${data.affectedCount || 0} plików do Bez katalogu).`,
+      });
+    } catch (err: any) {
+      setFolderMsg({
+        type: 'error',
+        text: err?.message || 'Błąd usuwania katalogu.',
+      });
+    } finally {
+      setIsDeletingFolder(false);
+    }
+  };
+
+  const handleMoveSoundToFolder = async (soundId: string, nextFolderId: string) => {
+    setMovingSoundId(soundId);
+    setFolderMsg(null);
+    try {
+      const res = await apiFetch(`/api/sounds/${encodeURIComponent(soundId)}/folder`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ folderId: nextFolderId || null }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        throw new Error(data?.error || 'Nie udało się przenieść dzwonka.');
+      }
+      await onRefreshSounds();
+    } catch (err: any) {
+      setFolderMsg({
+        type: 'error',
+        text: err?.message || 'Błąd przenoszenia dzwonka do katalogu.',
+      });
+    } finally {
+      setMovingSoundId(null);
+    }
+  };
+
+  // Upload & Audio Trimmer handlers
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (file.size > 20 * 1024 * 1024) {
-      alert('Plik audio nie może być większy niż 20MB.');
+    stopTrimPreview();
+    setUploadMsg(null);
+    setTrimDecodeNote(null);
+
+    if (file.size > 25 * 1024 * 1024) {
+      setUploadMsg({ type: 'error', text: 'Plik audio nie może być większy niż 25 MB.' });
       return;
     }
 
     const reader = new FileReader();
     reader.onload = () => {
       const base64 = reader.result as string;
-      setFileData({ base64, name: file.name });
-      if (!uploadName) {
-        setUploadName(file.name.replace(/\.[^/.]+$/, ''));
-      }
+      setFileData({ base64, name: file.name, sizeBytes: file.size });
+      setUploadName(file.name.replace(/\.[^/.]+$/, ''));
     };
     reader.readAsDataURL(file);
+
+    // Decode waveform + duration in browser for visual trimming
+    setIsDecodingAudio(true);
+    decodedAudioBufferRef.current = null;
+    setWaveformPeaks([]);
+    setTrimTotalDuration(0);
+    setTrimStart(0);
+    setTrimEnd(0);
+    try {
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const ctx = new AudioCtx();
+      try {
+        const arrBuf = await file.arrayBuffer();
+        const audioBuf = await ctx.decodeAudioData(arrBuf.slice(0));
+        decodedAudioBufferRef.current = audioBuf;
+        const dur = Math.round(audioBuf.duration * 100) / 100;
+        const barCount = 88;
+        const ch0 = audioBuf.getChannelData(0);
+        const step = Math.max(1, Math.floor(ch0.length / barCount));
+        const peaks: number[] = [];
+        for (let i = 0; i < barCount; i++) {
+          const startIdx = i * step;
+          const endIdx = Math.min(ch0.length, startIdx + step);
+          let maxAbs = 0;
+          const innerStep = Math.max(1, Math.floor((endIdx - startIdx) / 64));
+          for (let j = startIdx; j < endIdx; j += innerStep) {
+            const v = Math.abs(ch0[j]);
+            if (v > maxAbs) maxAbs = v;
+          }
+          peaks.push(Math.max(0.08, Math.min(1, maxAbs)));
+        }
+        setWaveformPeaks(peaks);
+        setTrimTotalDuration(dur);
+        setTrimStart(0);
+        setTrimEnd(dur);
+      } finally {
+        await ctx.close().catch(() => {});
+      }
+    } catch {
+      setTrimDecodeNote(
+        'Przeglądarka nie zdekodowała podglądu fali tego formatu, ale możesz wgrać plik lub podać zakres przycięcia w sekundach.'
+      );
+    } finally {
+      setIsDecodingAudio(false);
+    }
+  };
+
+  const handleToggleTrimPreview = async () => {
+    if (isPreviewingTrim) {
+      stopTrimPreview();
+      return;
+    }
+    const audioBuf = decodedAudioBufferRef.current;
+    if (!audioBuf || trimEnd <= trimStart) return;
+
+    bellPlayer.stop();
+    setActivePlayingId(null);
+    stopRemotePreview();
+
+    try {
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const ctx = new AudioCtx();
+      trimAudioCtxRef.current = ctx;
+
+      const src = ctx.createBufferSource();
+      src.buffer = audioBuf;
+
+      const gain = ctx.createGain();
+      const clipDuration = Math.max(0.3, trimEnd - trimStart);
+      const now = ctx.currentTime;
+      gain.gain.setValueAtTime(0.9, now);
+      if (trimFadeOut && clipDuration >= 1.5) {
+        const fadeLen = Math.min(1.0, clipDuration * 0.35);
+        gain.gain.setValueAtTime(0.9, now + clipDuration - fadeLen);
+        gain.gain.linearRampToValueAtTime(0.001, now + clipDuration);
+      }
+
+      src.connect(gain);
+      gain.connect(ctx.destination);
+      trimSourceNodeRef.current = src;
+      setIsPreviewingTrim(true);
+      setTrimPlayheadSec(trimStart);
+
+      const startedPerf = performance.now();
+      const updateHead = () => {
+        const elapsed = (performance.now() - startedPerf) / 1000;
+        if (elapsed >= clipDuration) {
+          setTrimPlayheadSec(null);
+          return;
+        }
+        setTrimPlayheadSec(trimStart + elapsed);
+        trimRafRef.current = requestAnimationFrame(updateHead);
+      };
+      trimRafRef.current = requestAnimationFrame(updateHead);
+
+      src.onended = () => {
+        stopTrimPreview();
+      };
+      src.start(0, trimStart, clipDuration);
+    } catch {
+      stopTrimPreview();
+    }
   };
 
   const handleUploadSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!fileData || !uploadName) return;
+    if (!fileData || !uploadName.trim()) return;
+
+    stopTrimPreview();
+    setUploadMsg(null);
+
+    const hasValidTrimRange = trimEnd > trimStart && (trimEnd - trimStart) >= 0.3;
+    const isTrimModified =
+      trimStart > 0.05 ||
+      (trimTotalDuration > 0 && trimEnd > 0 && trimEnd < trimTotalDuration - 0.05) ||
+      trimFadeOut;
+
+    if (isTrimModified && !hasValidTrimRange) {
+      setUploadMsg({
+        type: 'error',
+        text: 'Zakres przycięcia musi wynosić co najmniej 0.3 s (koniec większy od początku).',
+      });
+      return;
+    }
 
     try {
       setIsUploading(true);
       await onUploadCustomSound({
-        name: uploadName,
-        description: uploadDesc || 'Wgrany plik audio szkolnego radiowęzła',
+        name: uploadName.trim(),
+        description: uploadDesc.trim() || 'Wgrany plik audio szkolnego radiowęzła',
         musicalKey: uploadKey || 'Własny',
         base64Data: fileData.base64,
         filename: fileData.name,
+        folderId: uploadFolderId || null,
+        ...(isTrimModified && hasValidTrimRange
+          ? {
+              trimStartSeconds: Math.round(trimStart * 100) / 100,
+              trimEndSeconds: Math.round(trimEnd * 100) / 100,
+              fadeOut: trimFadeOut,
+            }
+          : {}),
       });
       setFileData(null);
+      decodedAudioBufferRef.current = null;
+      setWaveformPeaks([]);
+      setTrimTotalDuration(0);
+      setTrimStart(0);
+      setTrimEnd(0);
+      setTrimFadeOut(false);
+      setTrimDecodeNote(null);
       setUploadName('');
       setUploadDesc('');
-      setUploadMsg('Plik audio został pomyślnie zapisany na serwerze Debian!');
-      setTimeout(() => setUploadMsg(null), 3500);
-    } catch {
-      setUploadMsg('Błąd wgrywania pliku audio.');
+      if (uploadFileInputRef.current) {
+        uploadFileInputRef.current.value = '';
+      }
+      setUploadMsg({
+        type: 'success',
+        text: isTrimModified
+          ? 'Dźwięk został przycięty przez FFmpeg i zapisany w bazie!'
+          : 'Plik audio został pomyślnie zapisany na serwerze Debian!',
+      });
+      setTimeout(() => setUploadMsg(null), 4000);
+    } catch (err: any) {
+      setUploadMsg({
+        type: 'error',
+        text: err?.message || 'Błąd wgrywania pliku audio.',
+      });
     } finally {
       setIsUploading(false);
     }
@@ -679,6 +1072,14 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
   }, [sounds]);
 
   const effectivePoolCount = useMemo(() => {
+    if (randomizer.sourceMode === 'folder') {
+      const fid = randomizer.sourceFolderId;
+      if (!fid) return 0;
+      if (fid === '__uncategorized__') {
+        return folderCounts.uncategorized;
+      }
+      return folderCounts.counts.get(fid) || 0;
+    }
     if (randomizer.sourceMode === 'all_custom') {
       return custom.length > 0 ? custom.length : sounds.length;
     }
@@ -688,7 +1089,14 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
         : sounds.length;
     }
     return sounds.length;
-  }, [randomizer.sourceMode, randomizer.selectedSoundIds, custom.length, sounds.length]);
+  }, [
+    randomizer.sourceMode,
+    randomizer.sourceFolderId,
+    randomizer.selectedSoundIds,
+    custom.length,
+    sounds.length,
+    folderCounts,
+  ]);
 
   const sortedActiveDays = useMemo(() => {
     const order = [1, 2, 3, 4, 5, 6, 0];
@@ -919,6 +1327,19 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-2 text-xs">
+                <select
+                  value={remoteTargetFolderId}
+                  onChange={(e) => setRemoteTargetFolderId(e.target.value)}
+                  title="Katalog docelowy dla pobieranych dźwięków"
+                  className="px-2 py-1 rounded bg-slate-800 border border-slate-700 text-slate-200 text-xs"
+                >
+                  <option value="">Bez katalogu (domyślnie)</option>
+                  {bellFolders.map((f) => (
+                    <option key={f.id} value={f.id}>
+                      Katalog: {f.name}
+                    </option>
+                  ))}
+                </select>
                 <button
                   type="button"
                   onClick={() => setSelectedRemoteUrls(scanResult.files.map((f) => f.url))}
@@ -1339,15 +1760,22 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
                 </label>
                 <select
                   value={randomizer.sourceMode}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const nextMode = e.target.value as BellRandomizerConfig['sourceMode'];
                     updateRandomizer({
-                      sourceMode: e.target.value as BellRandomizerConfig['sourceMode'],
-                    })
-                  }
+                      sourceMode: nextMode,
+                      ...(nextMode === 'folder' && !randomizer.sourceFolderId
+                        ? { sourceFolderId: bellFolders[0]?.id || '__uncategorized__' }
+                        : {}),
+                    });
+                  }}
                   className="w-full px-2.5 py-1.5 bg-slate-800 border border-slate-700 rounded text-slate-100 text-xs"
                 >
                   <option value="all_custom">
-                    Własne i pobrane z katalogu WWW ({custom.length} plików)
+                    Wszystkie własne i z katalogu WWW ({custom.length} plików)
+                  </option>
+                  <option value="folder">
+                    Z konkretnego katalogu dzwonków ({bellFolders.length} katalogów)
                   </option>
                   <option value="all_sounds">
                     Wszystkie melodie w kontrolerze (wbudowane + własne: {sounds.length})
@@ -1356,6 +1784,45 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
                     Tylko wybrane ręcznie dźwięki ({randomizer.selectedSoundIds.length})
                   </option>
                 </select>
+
+                {randomizer.sourceMode === 'folder' && (
+                  <div className="mt-2.5 p-2.5 rounded-lg bg-slate-950/70 border border-slate-800 space-y-2">
+                    <label className="block text-[11px] font-semibold text-amber-300">
+                      Wybierz katalog do losowania:
+                    </label>
+                    <select
+                      value={randomizer.sourceFolderId || ''}
+                      onChange={(e) =>
+                        updateRandomizer({ sourceFolderId: e.target.value || null })
+                      }
+                      className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded text-slate-100 text-xs"
+                    >
+                      <option value="">-- Wybierz katalog dzwonków --</option>
+                      {bellFolders.map((f) => {
+                        const cnt = folderCounts.counts.get(f.id) || 0;
+                        return (
+                          <option key={f.id} value={f.id}>
+                            {f.name} ({cnt} {cnt === 1 ? 'plik' : cnt < 5 && cnt > 1 ? 'pliki' : 'plików'})
+                          </option>
+                        );
+                      })}
+                      <option value="__uncategorized__">
+                        Bez katalogu ({folderCounts.uncategorized} plików)
+                      </option>
+                    </select>
+                    {bellFolders.length === 0 && (
+                      <p className="text-[11px] text-amber-300/90">
+                        Nie utworzono jeszcze żadnego katalogu — dodaj katalog w sekcji „Katalogi dzwonków” poniżej (np. Dzwonki świąteczne).
+                      </p>
+                    )}
+                    {randomizer.sourceFolderId && effectivePoolCount === 0 && (
+                      <p className="text-[11px] text-rose-300">
+                        Wybrany katalog nie zawiera jeszcze żadnych dzwonków — wgraj nowe pliki lub przenieś istniejące do tego katalogu.
+                      </p>
+                    )}
+                  </div>
+                )}
+
                 {randomizer.sourceMode === 'all_custom' && custom.length === 0 && (
                   <p className="text-[11px] text-amber-300/90 mt-1">
                     Brak własnych dźwięków na kontrolerze — dopóki nie pobierzesz plików z WWW, losowanie skorzysta z wbudowanych melodii.
@@ -1386,7 +1853,7 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
             <div className="pt-3 border-t border-slate-800 space-y-2">
               <button
                 type="button"
-                disabled={isDrawingRand}
+                disabled={isDrawingRand || (randomizer.sourceMode === 'folder' && effectivePoolCount === 0)}
                 onClick={() => handleDrawRandomBells('cycle')}
                 className="w-full px-3 py-2.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs transition-colors cursor-pointer disabled:opacity-50 flex items-center justify-center gap-1.5 shadow-sm"
               >
@@ -1776,27 +2243,544 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
         </div>
       </div>
 
-      {/* Custom Uploads & Uploader Component */}
+      {/* Bell Folders Management & Custom Uploads / Audio Trimmer */}
+      <div className="bg-slate-800/80 border border-slate-700/80 rounded-xl p-5 shadow-sm space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-700/60">
+          <div className="flex items-center gap-2.5">
+            <Folder className="w-5 h-5 text-amber-400" />
+            <div>
+              <h3 className="text-sm font-bold text-white uppercase tracking-wider">
+                Katalogi Dzwonków ({bellFolders.length})
+              </h3>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Twórz tematyczne foldery (np. Dzwonki świąteczne, Wiosna, Egzaminy) — możesz przypisać dźwięki przy wgrywaniu lub losować z wybranego katalogu.
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setShowNewFolderForm((v) => !v)}
+            className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold text-xs transition-colors cursor-pointer flex items-center gap-1.5 shadow-sm"
+          >
+            <FolderPlus className="w-3.5 h-3.5" />
+            <span>{showNewFolderForm ? 'Ukryj formularz' : 'Dodaj katalog'}</span>
+          </button>
+        </div>
+
+        {showNewFolderForm && (
+          <form
+            onSubmit={handleCreateFolder}
+            className="p-3.5 rounded-xl bg-slate-900/80 border border-amber-500/40 grid grid-cols-1 md:grid-cols-12 gap-3 items-end text-xs"
+          >
+            <div className="md:col-span-4">
+              <label className="block text-slate-300 font-medium mb-1">Nazwa katalogu *</label>
+              <input
+                type="text"
+                required
+                value={newFolderName}
+                onChange={(e) => setNewFolderName(e.target.value)}
+                placeholder="np. Dzwonki świąteczne"
+                className="w-full px-3 py-1.5 bg-slate-950 border border-slate-700 rounded text-slate-100 focus:outline-none focus:border-amber-400"
+              />
+            </div>
+            <div className="md:col-span-5">
+              <label className="block text-slate-300 font-medium mb-1">Opis (opcjonalnie)</label>
+              <input
+                type="text"
+                value={newFolderDesc}
+                onChange={(e) => setNewFolderDesc(e.target.value)}
+                placeholder="np. Kolędy i dzwonki zimowe na grudzień"
+                className="w-full px-3 py-1.5 bg-slate-950 border border-slate-700 rounded text-slate-100 focus:outline-none focus:border-amber-400"
+              />
+            </div>
+            <div className="md:col-span-3 flex items-center gap-2">
+              <button
+                type="submit"
+                disabled={isCreatingFolder || !newFolderName.trim()}
+                className="flex-1 py-1.5 px-3 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold cursor-pointer disabled:opacity-50"
+              >
+                {isCreatingFolder ? 'Tworzenie...' : 'Utwórz katalog'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowNewFolderForm(false)}
+                className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
+                title="Anuluj"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </form>
+        )}
+
+        {folderMsg && (
+          <div
+            className={`p-2.5 rounded-lg border text-xs flex items-center justify-between gap-2 ${
+              folderMsg.type === 'error'
+                ? 'bg-rose-950/50 border-rose-800 text-rose-200'
+                : 'bg-emerald-950/50 border-emerald-800 text-emerald-200'
+            }`}
+          >
+            <span>{folderMsg.text}</span>
+            <button
+              type="button"
+              onClick={() => setFolderMsg(null)}
+              className="text-slate-400 hover:text-white cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Folder Filter & Management Bar */}
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <button
+            type="button"
+            onClick={() => setActiveFolderFilter('__all__')}
+            className={`px-3 py-1.5 rounded-lg border font-semibold transition-colors cursor-pointer ${
+              activeFolderFilter === '__all__'
+                ? 'bg-amber-400 text-slate-950 border-amber-300'
+                : 'bg-slate-900/80 border-slate-700 text-slate-300 hover:bg-slate-800'
+            }`}
+          >
+            Wszystkie własne ({custom.length})
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setActiveFolderFilter('__uncategorized__');
+              setUploadFolderId('');
+            }}
+            className={`px-3 py-1.5 rounded-lg border font-medium transition-colors cursor-pointer ${
+              activeFolderFilter === '__uncategorized__'
+                ? 'bg-amber-400 text-slate-950 border-amber-300'
+                : 'bg-slate-900/80 border-slate-700 text-slate-300 hover:bg-slate-800'
+            }`}
+          >
+            Bez katalogu ({folderCounts.uncategorized})
+          </button>
+
+          {bellFolders.map((folder) => {
+            const count = folderCounts.counts.get(folder.id) || 0;
+            const isActive = activeFolderFilter === folder.id;
+            const isEditing = editingFolderId === folder.id;
+            const isConfirmDelete = confirmDeleteFolderId === folder.id;
+
+            if (isEditing) {
+              return (
+                <div
+                  key={folder.id}
+                  className="flex flex-wrap items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900 border border-amber-500/70"
+                >
+                  <input
+                    type="text"
+                    value={editingFolderName}
+                    onChange={(e) => setEditingFolderName(e.target.value)}
+                    className="px-2 py-0.5 bg-slate-950 border border-slate-700 rounded text-slate-100 text-xs w-36"
+                    placeholder="Nazwa katalogu"
+                  />
+                  <input
+                    type="text"
+                    value={editingFolderDesc}
+                    onChange={(e) => setEditingFolderDesc(e.target.value)}
+                    className="px-2 py-0.5 bg-slate-950 border border-slate-700 rounded text-slate-300 text-xs w-40"
+                    placeholder="Opis (opcjonalnie)"
+                  />
+                  <button
+                    type="button"
+                    disabled={isSavingFolder || !editingFolderName.trim()}
+                    onClick={() => handleSaveEditedFolder(folder.id)}
+                    className="px-2 py-0.5 rounded bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    Zapisz
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditingFolderId(null)}
+                    className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
+                  >
+                    Anuluj
+                  </button>
+                </div>
+              );
+            }
+
+            if (isConfirmDelete) {
+              return (
+                <div
+                  key={folder.id}
+                  className="flex flex-wrap items-center gap-2 px-2.5 py-1.5 rounded-lg bg-rose-950/70 border border-rose-700 text-rose-100"
+                >
+                  <span className="font-semibold">Usunąć „{folder.name}”?</span>
+                  <label className="flex items-center gap-1 text-[11px] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={deleteFolderSoundsToo}
+                      onChange={(e) => setDeleteFolderSoundsToo(e.target.checked)}
+                      className="w-3.5 h-3.5 rounded bg-slate-950 border-rose-700"
+                    />
+                    <span>Usuń też pliki ({count})</span>
+                  </label>
+                  <button
+                    type="button"
+                    disabled={isDeletingFolder}
+                    onClick={() => handleConfirmDeleteFolder(folder.id)}
+                    className="px-2 py-0.5 rounded bg-rose-500 hover:bg-rose-400 text-white font-bold cursor-pointer"
+                  >
+                    {isDeletingFolder ? 'Usuwanie...' : 'Potwierdź'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmDeleteFolderId(null);
+                      setDeleteFolderSoundsToo(false);
+                    }}
+                    className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                  >
+                    Anuluj
+                  </button>
+                </div>
+              );
+            }
+
+            return (
+              <div
+                key={folder.id}
+                className={`flex items-center rounded-lg border transition-colors ${
+                  isActive
+                    ? 'bg-amber-400/20 border-amber-400 text-amber-200'
+                    : 'bg-slate-900/80 border-slate-700 text-slate-200'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveFolderFilter(folder.id);
+                    setUploadFolderId(folder.id);
+                  }}
+                  title={folder.description || folder.name}
+                  className="px-2.5 py-1.5 flex items-center gap-1.5 font-medium cursor-pointer"
+                >
+                  <Folder className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span>{folder.name}</span>
+                  <span className="px-1.5 py-0.2 rounded bg-slate-950/70 text-[10px] font-mono text-slate-300">
+                    {count}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingFolderId(folder.id);
+                    setEditingFolderName(folder.name);
+                    setEditingFolderDesc(folder.description || '');
+                    setConfirmDeleteFolderId(null);
+                  }}
+                  title="Zmień nazwę katalogu"
+                  className="p-1.5 text-slate-400 hover:text-amber-300 cursor-pointer"
+                >
+                  <Pencil className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmDeleteFolderId(folder.id);
+                    setDeleteFolderSoundsToo(false);
+                    setEditingFolderId(null);
+                  }}
+                  title="Usuń katalog"
+                  className="pr-2 pl-1 py-1.5 text-slate-400 hover:text-rose-400 cursor-pointer"
+                >
+                  <Trash2 className="w-3 h-3" />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Custom Uploads & Audio Trimmer Component */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        {/* Upload Form (5 cols) */}
+        {/* Upload Form + Audio Trimmer (5 cols) */}
         <div className="lg:col-span-5 bg-slate-800/80 border border-slate-700/80 rounded-xl p-5 shadow-sm space-y-4">
-          <div className="flex items-center gap-2 pb-3 border-b border-slate-700/60">
-            <Upload className="w-4 h-4 text-amber-400" />
-            <h3 className="text-sm font-bold text-white uppercase tracking-wider">
-              Wgraj Własny Dźwięk (MP3 / WAV)
-            </h3>
+          <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-700/60">
+            <div className="flex items-center gap-2">
+              <Upload className="w-4 h-4 text-amber-400" />
+              <h3 className="text-sm font-bold text-white uppercase tracking-wider">
+                Wgraj i Przytnij Dźwięk
+              </h3>
+            </div>
+            <span className="text-[11px] text-slate-400 font-mono">MP3 / WAV / OGG / M4A / FLAC</span>
           </div>
 
           <form onSubmit={handleUploadSubmit} className="space-y-3 text-xs">
             <div>
-              <label className="block text-slate-300 mb-1">Plik audio ze szkoły (max 20MB)</label>
+              <label className="block text-slate-300 mb-1">Zapisz do katalogu</label>
+              <div className="flex items-center gap-2">
+                <select
+                  value={uploadFolderId}
+                  onChange={(e) => setUploadFolderId(e.target.value)}
+                  className="flex-1 px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded text-slate-200 focus:outline-none focus:border-amber-400"
+                >
+                  <option value="">Bez katalogu (ogólne własne)</option>
+                  {bellFolders.map((f) => (
+                    <option key={f.id} value={f.id}>
+                      {f.name}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => setShowNewFolderForm(true)}
+                  title="Utwórz nowy katalog"
+                  className="px-2.5 py-1.5 rounded bg-slate-700 hover:bg-slate-600 text-amber-300 font-semibold cursor-pointer shrink-0 flex items-center gap-1"
+                >
+                  <FolderPlus className="w-3.5 h-3.5" />
+                  <span>Nowy</span>
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-slate-300 mb-1">Plik audio ze szkoły (max 25 MB)</label>
               <input
+                ref={uploadFileInputRef}
                 type="file"
-                accept=".mp3,.wav,.ogg"
+                accept=".mp3,.wav,.ogg,.m4a,.flac"
                 onChange={handleFileChange}
                 className="w-full text-slate-400 text-xs file:mr-2 file:py-1.5 file:px-3 file:rounded file:border-0 file:text-xs file:bg-slate-700 file:text-slate-200 hover:file:bg-slate-600 file:cursor-pointer"
               />
             </div>
+
+            {/* Interactive Audio Trimmer Panel */}
+            {fileData && (
+              <div className="p-3.5 rounded-xl bg-slate-900/90 border border-amber-500/35 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-amber-300 font-bold">
+                    <Scissors className="w-3.5 h-3.5" />
+                    <span>Przycinanie dzwonka przed zapisem</span>
+                  </div>
+                  {trimTotalDuration > 0 && (
+                    <span className="font-mono text-[11px] text-slate-300">
+                      Wybrano:{' '}
+                      <strong className="text-amber-300">
+                        {Math.max(0, trimEnd - trimStart).toFixed(1)}s
+                      </strong>{' '}
+                      / {trimTotalDuration.toFixed(1)}s
+                    </span>
+                  )}
+                </div>
+
+                {isDecodingAudio ? (
+                  <div className="py-4 text-center text-[11px] text-slate-400">
+                    Analizowanie przebiegu fali dźwiękowej...
+                  </div>
+                ) : waveformPeaks.length > 0 && trimTotalDuration > 0 ? (
+                  <>
+                    {/* Waveform Visualization */}
+                    <div
+                      className="relative h-16 bg-slate-950 border border-slate-800 rounded-lg px-1.5 py-2 flex items-center gap-[2px] cursor-pointer select-none overflow-hidden"
+                      title="Kliknij na fali, aby ustawić bliższy znacznik (Początek lub Koniec)"
+                      onClick={(e) => {
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                        const clickedSec = Math.round(ratio * trimTotalDuration * 10) / 10;
+                        if (Math.abs(clickedSec - trimStart) <= Math.abs(clickedSec - trimEnd)) {
+                          setTrimStart(Math.min(clickedSec, Math.max(0, trimEnd - 0.3)));
+                        } else {
+                          setTrimEnd(Math.max(clickedSec, Math.min(trimTotalDuration, trimStart + 0.3)));
+                        }
+                      }}
+                    >
+                      {waveformPeaks.map((peak, idx) => {
+                        const barSec = ((idx + 0.5) / waveformPeaks.length) * trimTotalDuration;
+                        const inRange = barSec >= trimStart && barSec <= trimEnd;
+                        return (
+                          <div
+                            key={idx}
+                            className={`flex-1 rounded-full transition-colors ${
+                              inRange ? 'bg-amber-400' : 'bg-slate-700/45'
+                            }`}
+                            style={{ height: `${Math.round(peak * 100)}%` }}
+                          />
+                        );
+                      })}
+
+                      {/* Playhead indicator */}
+                      {trimPlayheadSec !== null && trimTotalDuration > 0 && (
+                        <div
+                          className="absolute top-0 bottom-0 w-0.5 bg-emerald-400 pointer-events-none"
+                          style={{
+                            left: `${Math.max(0, Math.min(100, (trimPlayheadSec / trimTotalDuration) * 100))}%`,
+                          }}
+                        />
+                      )}
+                    </div>
+
+                    {/* Quick Duration Presets */}
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                      <span className="text-slate-400 mr-1">Szybko:</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTrimStart(0);
+                          setTrimEnd(trimTotalDuration);
+                        }}
+                        className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                      >
+                        Cały plik
+                      </button>
+                      {[5, 8, 12, 15].map((sec) => (
+                        <button
+                          key={sec}
+                          type="button"
+                          onClick={() => {
+                            const nextEnd = Math.min(trimTotalDuration, Math.round((trimStart + sec) * 10) / 10);
+                            setTrimEnd(Math.max(Math.min(trimTotalDuration, trimStart + 0.5), nextEnd));
+                          }}
+                          className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-amber-300 cursor-pointer"
+                        >
+                          +{sec}s
+                        </button>
+                      ))}
+                    </div>
+
+                    {/* Precision Range & Numeric Controls */}
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <div className="flex items-center justify-between text-[11px] text-slate-300 mb-1">
+                          <span>Początek (Od):</span>
+                          <span className="font-mono text-amber-300">{trimStart.toFixed(1)}s</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={Math.max(0, trimEnd - 0.3)}
+                          step={0.1}
+                          value={trimStart}
+                          onChange={(e) => {
+                            const val = parseFloat(e.target.value);
+                            setTrimStart(Math.min(val, Math.max(0, trimEnd - 0.3)));
+                          }}
+                          className="w-full accent-amber-400 cursor-pointer"
+                        />
+                        <input
+                          type="number"
+                          min={0}
+                          max={Math.max(0, trimEnd - 0.3)}
+                          step={0.1}
+                          value={Number(trimStart.toFixed(1))}
+                          onChange={(e) => {
+                            const val = parseFloat(e.target.value);
+                            if (Number.isFinite(val)) {
+                              setTrimStart(Math.max(0, Math.min(val, Math.max(0, trimEnd - 0.3))));
+                            }
+                          }}
+                          className="mt-1 w-full px-2 py-1 bg-slate-950 border border-slate-700 rounded text-slate-200 font-mono text-[11px]"
+                        />
+                      </div>
+
+                      <div>
+                        <div className="flex items-center justify-between text-[11px] text-slate-300 mb-1">
+                          <span>Koniec (Do):</span>
+                          <span className="font-mono text-amber-300">{trimEnd.toFixed(1)}s</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={Math.min(trimTotalDuration, trimStart + 0.3)}
+                          max={trimTotalDuration}
+                          step={0.1}
+                          value={trimEnd}
+                          onChange={(e) => {
+                            const val = parseFloat(e.target.value);
+                            setTrimEnd(Math.max(val, Math.min(trimTotalDuration, trimStart + 0.3)));
+                          }}
+                          className="w-full accent-amber-400 cursor-pointer"
+                        />
+                        <input
+                          type="number"
+                          min={Math.min(trimTotalDuration, trimStart + 0.3)}
+                          max={trimTotalDuration}
+                          step={0.1}
+                          value={Number(trimEnd.toFixed(1))}
+                          onChange={(e) => {
+                            const val = parseFloat(e.target.value);
+                            if (Number.isFinite(val)) {
+                              setTrimEnd(Math.min(trimTotalDuration, Math.max(val, trimStart + 0.3)));
+                            }
+                          }}
+                          className="mt-1 w-full px-2 py-1 bg-slate-950 border border-slate-700 rounded text-slate-200 font-mono text-[11px]"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={trimFadeOut}
+                          onChange={(e) => setTrimFadeOut(e.target.checked)}
+                          className="w-3.5 h-3.5 rounded bg-slate-950 border-slate-700 text-amber-400"
+                        />
+                        <span>Wyciszenie na końcu (Fade-out 1s)</span>
+                      </label>
+
+                      <button
+                        type="button"
+                        onClick={handleToggleTrimPreview}
+                        disabled={trimEnd - trimStart < 0.3}
+                        className={`px-3 py-1 rounded-lg font-semibold text-xs flex items-center gap-1.5 cursor-pointer transition-colors ${
+                          isPreviewingTrim
+                            ? 'bg-rose-500 hover:bg-rose-400 text-white'
+                            : 'bg-slate-800 hover:bg-slate-700 border border-slate-600 text-amber-300'
+                        }`}
+                      >
+                        {isPreviewingTrim ? (
+                          <>
+                            <Square className="w-3 h-3" />
+                            <span>Zatrzymaj odsłuch</span>
+                          </>
+                        ) : (
+                          <>
+                            <Play className="w-3 h-3 fill-current" />
+                            <span>Odsłuchaj fragment</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <div className="space-y-2 text-[11px] text-slate-400">
+                    {trimDecodeNote && <p className="text-amber-300/90">{trimDecodeNote}</p>}
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="block text-slate-300 mb-0.5">Od (sekundy, opcj.)</label>
+                        <input
+                          type="number"
+                          min={0}
+                          step={0.1}
+                          value={trimStart}
+                          onChange={(e) => setTrimStart(Math.max(0, Number(e.target.value) || 0))}
+                          className="w-full px-2 py-1 bg-slate-950 border border-slate-700 rounded text-slate-200 font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-slate-300 mb-0.5">Do (sekundy, 0 = bez cięcia)</label>
+                        <input
+                          type="number"
+                          min={0}
+                          step={0.1}
+                          value={trimEnd}
+                          onChange={(e) => setTrimEnd(Math.max(0, Number(e.target.value) || 0))}
+                          className="w-full px-2 py-1 bg-slate-950 border border-slate-700 rounded text-slate-200 font-mono"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             <div>
               <label className="block text-slate-300 mb-1">Nazwa dzwonka</label>
@@ -1805,7 +2789,7 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
                 required
                 value={uploadName}
                 onChange={(e) => setUploadName(e.target.value)}
-                placeholder="np. Dzwonek Szkolny - Motyw Orkiestry"
+                placeholder="np. Dzwonek Świąteczny - Last Christmas"
                 className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 rounded text-slate-200 focus:outline-none focus:border-amber-400"
               />
             </div>
@@ -1816,23 +2800,29 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
                 type="text"
                 value={uploadDesc}
                 onChange={(e) => setUploadDesc(e.target.value)}
-                placeholder="np. Utwór skomponowany przez uczniów na 50-lecie szkoły"
+                placeholder="np. Krótki motyw na okres świąteczny"
                 className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 rounded text-slate-200 focus:outline-none focus:border-amber-400"
               />
             </div>
 
             <button
               type="submit"
-              disabled={!fileData || !uploadName || isUploading}
+              disabled={!fileData || !uploadName.trim() || isUploading}
               className="w-full py-2 px-4 rounded-lg bg-amber-400 hover:bg-amber-300 active:bg-amber-500 text-slate-950 font-semibold text-xs transition-colors cursor-pointer disabled:opacity-40 flex items-center justify-center gap-1.5 shadow-sm"
             >
               <Upload className="w-3.5 h-3.5" />
-              <span>{isUploading ? 'Wgrywanie na Debian...' : 'Zapisz Dźwięk w Radiowęźle'}</span>
+              <span>{isUploading ? 'Przetwarzanie i zapisywanie...' : 'Zapisz Dźwięk w Radiowęźle'}</span>
             </button>
 
             {uploadMsg && (
-              <div className="p-2 rounded bg-slate-900 border border-emerald-800 text-emerald-300 text-center font-mono">
-                {uploadMsg}
+              <div
+                className={`p-2 rounded border text-center font-mono ${
+                  uploadMsg.type === 'error'
+                    ? 'bg-rose-950/60 border-rose-800 text-rose-200'
+                    : 'bg-slate-900 border-emerald-800 text-emerald-300'
+                }`}
+              >
+                {uploadMsg.text}
               </div>
             )}
           </form>
@@ -1844,26 +2834,33 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
             <div className="flex items-center gap-2">
               <FileAudio className="w-4 h-4 text-amber-400" />
               <h3 className="text-sm font-bold text-white uppercase tracking-wider">
-                Własne i Zsynchronizowane Dźwięki ({custom.length})
+                {activeFolderFilter === '__all__'
+                  ? `Własne i Zsynchronizowane Dźwięki (${filteredCustomSounds.length})`
+                  : activeFolderFilter === '__uncategorized__'
+                  ? `Dźwięki bez katalogu (${filteredCustomSounds.length})`
+                  : `Katalog: ${folderById.get(activeFolderFilter)?.name || ''} (${filteredCustomSounds.length})`}
               </h3>
             </div>
             <span className="text-xs text-slate-400">Zapisane w /data/sounds/</span>
           </div>
 
-          {custom.length === 0 ? (
+          {filteredCustomSounds.length === 0 ? (
             <div className="p-8 text-center text-xs text-slate-400 bg-slate-900/40 border border-slate-800 rounded-lg">
-              Brak własnych plików audio. Możesz pobrać dźwięki z katalogu WWW powyżej lub wgrać plik ręcznie po lewej stronie.
+              {custom.length === 0
+                ? 'Brak własnych plików audio. Możesz pobrać dźwięki z katalogu WWW powyżej lub wgrać plik po lewej stronie.'
+                : 'Brak dźwięków w wybranym katalogu. Możesz wgrać nowy dźwięk po lewej lub przenieść istniejące z innych katalogów.'}
             </div>
           ) : (
-            <div className="space-y-2 max-h-96 overflow-y-auto pr-1">
-              {custom.map((sound) => {
+            <div className="space-y-2 max-h-[30rem] overflow-y-auto pr-1">
+              {filteredCustomSounds.map((sound) => {
                 const isPlaying = activePlayingId === sound.id;
+                const soundFolder = sound.folderId ? folderById.get(sound.folderId) : undefined;
                 return (
                   <div
                     key={sound.id}
-                    className="p-3 rounded-lg bg-slate-900/70 border border-slate-700/60 flex items-center justify-between gap-2 text-xs"
+                    className="p-3 rounded-lg bg-slate-900/70 border border-slate-700/60 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 text-xs"
                   >
-                    <div className="flex items-center gap-3 min-w-0">
+                    <div className="flex items-center gap-3 min-w-0 flex-1">
                       <button
                         type="button"
                         onClick={() => handleTogglePlay(sound)}
@@ -1876,12 +2873,23 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
                         {isPlaying ? <Square className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5 fill-current" />}
                       </button>
 
-                      <div className="min-w-0">
-                        <div className="font-semibold text-white flex flex-wrap items-center gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="font-semibold text-white flex flex-wrap items-center gap-1.5">
                           <span className="truncate">{sound.name}</span>
+                          {soundFolder && (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-950/60 border border-amber-700/70 text-amber-300 text-[10px] font-medium flex items-center gap-1">
+                              <Folder className="w-2.5 h-2.5" />
+                              {soundFolder.name}
+                            </span>
+                          )}
                           {sound.syncedFromRemote && (
                             <span className="px-1.5 py-0.5 rounded bg-sky-950/70 border border-sky-800 text-sky-300 text-[10px] font-normal">
                               Katalog WWW
+                            </span>
+                          )}
+                          {typeof sound.durationSeconds === 'number' && sound.durationSeconds > 0 && (
+                            <span className="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 text-slate-400 text-[10px] font-mono">
+                              {sound.durationSeconds.toFixed(1)}s
                             </span>
                           )}
                         </div>
@@ -1892,14 +2900,31 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
                       </div>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => onDeleteCustomSound(sound.id)}
-                      className="p-1.5 text-slate-400 hover:text-rose-400 hover:bg-rose-950/40 rounded transition-colors cursor-pointer shrink-0"
-                      title="Usuń plik"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <select
+                        value={sound.folderId && folderById.has(sound.folderId) ? sound.folderId : ''}
+                        disabled={movingSoundId === sound.id}
+                        onChange={(e) => handleMoveSoundToFolder(sound.id, e.target.value)}
+                        title="Przypisz do katalogu"
+                        className="px-2 py-1 bg-slate-950 border border-slate-700 rounded text-[11px] text-slate-300 max-w-[140px] cursor-pointer disabled:opacity-50"
+                      >
+                        <option value="">Bez katalogu</option>
+                        {bellFolders.map((f) => (
+                          <option key={f.id} value={f.id}>
+                            {f.name}
+                          </option>
+                        ))}
+                      </select>
+
+                      <button
+                        type="button"
+                        onClick={() => onDeleteCustomSound(sound.id)}
+                        className="p-1.5 text-slate-400 hover:text-rose-400 hover:bg-rose-950/40 rounded transition-colors cursor-pointer shrink-0"
+                        title="Usuń plik"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
                 );
               })}

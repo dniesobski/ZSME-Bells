@@ -8,6 +8,7 @@ export const DEFAULT_BELL_RANDOMIZER_CONFIG: BellRandomizerConfig = {
   drawTime: '18:00',
   activeDays: [1, 2, 3, 4, 5],
   sourceMode: 'all_custom',
+  sourceFolderId: null,
   selectedSoundIds: [],
   avoidRepeatsInWeek: true,
   noRepeatWeeks: 4,
@@ -458,5 +459,6 @@ export const INITIAL_CONFIG: AppConfig = {
   tvDisplay: DEFAULT_TV_DISPLAY_CONFIG,
   tvSlideshow: DEFAULT_TV_SLIDESHOW_CONFIG,
   remoteBellsUrl: DEFAULT_REMOTE_BELLS_URL,
+  bellFolders: [],
   bellRandomizer: DEFAULT_BELL_RANDOMIZER_CONFIG,
 };

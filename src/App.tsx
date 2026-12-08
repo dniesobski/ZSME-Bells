@@ -449,6 +449,10 @@ export default function App() {
     musicalKey: string;
     base64Data: string;
     filename: string;
+    folderId?: string | null;
+    trimStartSeconds?: number | null;
+    trimEndSeconds?: number | null;
+    fadeOut?: boolean;
   }) => {
     const res = await apiFetch('/api/sounds/upload', {
       method: 'POST',
@@ -464,7 +468,8 @@ export default function App() {
       await fetchHistory();
       showNotification('Plik audio dodany do bazy dzwonków!', 'success');
     } else {
-      throw new Error('Błąd wgrywania');
+      const errJson = await res.json().catch(() => ({}));
+      throw new Error(errJson?.error || 'Błąd wgrywania pliku audio');
     }
   };
 

@@ -19,6 +19,7 @@ import {
   AmplifierStatus,
   AppConfig,
   AuthStatus,
+  BellFolder,
   BellHistoryEntry,
   BellItem,
   BellRandomizerConfig,
@@ -149,9 +150,30 @@ if (fs.existsSync(CONFIG_FILE)) {
       typeof parsed.remoteBellsUrl === 'string' && parsed.remoteBellsUrl.trim()
         ? parsed.remoteBellsUrl.trim()
         : DEFAULT_REMOTE_BELLS_URL;
+    config.bellFolders = Array.isArray(parsed.bellFolders)
+      ? parsed.bellFolders
+          .filter(
+            (f: unknown): f is BellFolder =>
+              Boolean(f) &&
+              typeof f === 'object' &&
+              typeof (f as BellFolder).id === 'string' &&
+              typeof (f as BellFolder).name === 'string' &&
+              (f as BellFolder).name.trim().length > 0
+          )
+          .map((f: BellFolder) => ({
+            id: f.id.trim(),
+            name: f.name.trim().slice(0, 80),
+            description: typeof f.description === 'string' ? f.description.trim().slice(0, 200) : '',
+            createdAt: typeof f.createdAt === 'string' ? f.createdAt : new Date().toISOString(),
+          }))
+      : [];
     config.bellRandomizer = {
       ...DEFAULT_BELL_RANDOMIZER_CONFIG,
       ...(parsed.bellRandomizer && typeof parsed.bellRandomizer === 'object' ? parsed.bellRandomizer : {}),
+      sourceFolderId:
+        typeof parsed.bellRandomizer?.sourceFolderId === 'string' && parsed.bellRandomizer.sourceFolderId.trim()
+          ? parsed.bellRandomizer.sourceFolderId.trim()
+          : null,
       activeDays: Array.isArray(parsed.bellRandomizer?.activeDays)
         ? parsed.bellRandomizer.activeDays
         : DEFAULT_BELL_RANDOMIZER_CONFIG.activeDays,
@@ -1244,11 +1266,129 @@ function findSoundNameById(soundId: string | undefined | null): string {
   return soundId;
 }
 
+function getBellFolders(): BellFolder[] {
+  return Array.isArray(config.bellFolders) ? config.bellFolders : [];
+}
+
+function resolveValidBellFolderId(rawFolderId: unknown): string | null {
+  if (typeof rawFolderId !== 'string') return null;
+  const trimmed = rawFolderId.trim();
+  if (!trimmed || trimmed === '__uncategorized__' || trimmed === '__all__') return null;
+  const exists = getBellFolders().some((f) => f.id === trimmed);
+  return exists ? trimmed : null;
+}
+
+function findBellFolderNameById(folderId?: string | null): string {
+  if (!folderId || folderId === '__uncategorized__') return 'Bez katalogu';
+  return getBellFolders().find((f) => f.id === folderId)?.name || 'Nieznany katalog';
+}
+
+function sanitizeBellFolders(raw: unknown): BellFolder[] | null {
+  if (!Array.isArray(raw)) return null;
+  const seenIds = new Set<string>();
+  const result: BellFolder[] = [];
+  for (const item of raw.slice(0, 100)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const name = typeof obj.name === 'string' ? obj.name.trim().slice(0, 80) : '';
+    if (!name) continue;
+    const rawId = typeof obj.id === 'string' ? obj.id.trim() : '';
+    const safeId = rawId && /^[a-zA-Z0-9_-]{2,80}$/.test(rawId)
+      ? rawId
+      : `folder_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+    if (seenIds.has(safeId)) continue;
+    seenIds.add(safeId);
+    result.push({
+      id: safeId,
+      name,
+      description: typeof obj.description === 'string' ? obj.description.trim().slice(0, 200) : '',
+      createdAt: typeof obj.createdAt === 'string' && obj.createdAt.trim() ? obj.createdAt : new Date().toISOString(),
+    });
+  }
+  return result;
+}
+
+function probeAudioDurationSeconds(filePath: string): number {
+  try {
+    const out = execFileSync(
+      'ffprobe',
+      [
+        '-v',
+        'error',
+        '-show_entries',
+        'format=duration',
+        '-of',
+        'default=noprint_wrappers=1:nokey=1',
+        filePath,
+      ],
+      { timeout: 10000, encoding: 'utf-8' }
+    );
+    const val = parseFloat(String(out).trim());
+    if (Number.isFinite(val) && val > 0) {
+      return Math.round(val * 100) / 100;
+    }
+  } catch {}
+  return 0;
+}
+
+function trimAudioFileWithFfmpeg(
+  inputPath: string,
+  outputPath: string,
+  targetExt: string,
+  startSec: number,
+  endSec: number,
+  fadeOut: boolean
+): void {
+  const durationSec = Math.max(0.3, endSec - startSec);
+  const args: string[] = [
+    '-y',
+    '-ss',
+    startSec.toFixed(3),
+    '-to',
+    endSec.toFixed(3),
+    '-i',
+    inputPath,
+    '-vn',
+  ];
+
+  if (fadeOut && durationSec >= 1.5) {
+    const fadeDuration = Math.min(1.0, durationSec * 0.35);
+    const fadeStart = Math.max(0, durationSec - fadeDuration);
+    args.push('-af', `afade=t=out:st=${fadeStart.toFixed(3)}:d=${fadeDuration.toFixed(3)}`);
+  }
+
+  switch (targetExt.toLowerCase()) {
+    case '.wav':
+      args.push('-c:a', 'pcm_s16le');
+      break;
+    case '.ogg':
+      args.push('-c:a', 'libvorbis', '-q:a', '4');
+      break;
+    case '.m4a':
+      args.push('-c:a', 'aac', '-b:a', '192k');
+      break;
+    case '.flac':
+      args.push('-c:a', 'flac');
+      break;
+    case '.mp3':
+    default:
+      args.push('-c:a', 'libmp3lame', '-q:a', '2');
+      break;
+  }
+
+  args.push(outputPath);
+  execFileSync('ffmpeg', args, { timeout: 30000, stdio: 'pipe' });
+}
+
 function getBellRandomizerConfig(): BellRandomizerConfig {
   const raw = config.bellRandomizer;
   return {
     ...DEFAULT_BELL_RANDOMIZER_CONFIG,
     ...(raw || {}),
+    sourceFolderId:
+      typeof raw?.sourceFolderId === 'string' && raw.sourceFolderId.trim()
+        ? raw.sourceFolderId.trim()
+        : null,
     noRepeatWeeks: getNoRepeatWeeks(raw),
     activeDays:
       Array.isArray(raw?.activeDays) && raw.activeDays.length > 0
@@ -1262,6 +1402,14 @@ function getBellRandomizerConfig(): BellRandomizerConfig {
 
 function getSoundPoolForRandomizer(randCfg: BellRandomizerConfig): SoundTrack[] {
   const allTracks = getAllAvailableTracks();
+  if (randCfg.sourceMode === 'folder') {
+    const folderId = randCfg.sourceFolderId;
+    if (!folderId) return [];
+    if (folderId === '__uncategorized__') {
+      return customSounds.filter((s) => Boolean(s.id) && !s.folderId);
+    }
+    return customSounds.filter((s) => Boolean(s.id) && s.folderId === folderId);
+  }
   if (randCfg.sourceMode === 'all_custom') {
     const customOnly = customSounds.filter((s) => Boolean(s.id));
     if (customOnly.length > 0) return customOnly;
@@ -1461,9 +1609,26 @@ function sanitizeBellRandomizerConfig(raw: unknown): BellRandomizerConfig | null
     : base.activeDays;
 
   const sourceMode =
-    src.sourceMode === 'all_custom' || src.sourceMode === 'all_sounds' || src.sourceMode === 'selected_ids'
+    src.sourceMode === 'all_custom' ||
+    src.sourceMode === 'all_sounds' ||
+    src.sourceMode === 'selected_ids' ||
+    src.sourceMode === 'folder'
       ? src.sourceMode
       : base.sourceMode;
+
+  let sourceFolderId: string | null = base.sourceFolderId ?? null;
+  if ('sourceFolderId' in src) {
+    if (src.sourceFolderId === null || src.sourceFolderId === '') {
+      sourceFolderId = null;
+    } else if (typeof src.sourceFolderId === 'string') {
+      const candidate = src.sourceFolderId.trim();
+      if (candidate === '__uncategorized__' || getBellFolders().some((f) => f.id === candidate)) {
+        sourceFolderId = candidate;
+      } else {
+        sourceFolderId = null;
+      }
+    }
+  }
 
   const selectedSoundIds = Array.isArray(src.selectedSoundIds)
     ? src.selectedSoundIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).slice(0, 500)
@@ -1498,6 +1663,7 @@ function sanitizeBellRandomizerConfig(raw: unknown): BellRandomizerConfig | null
     drawTime,
     activeDays: activeDays.length > 0 ? activeDays : [1, 2, 3, 4, 5],
     sourceMode,
+    sourceFolderId,
     selectedSoundIds,
     avoidRepeatsInWeek: 'avoidRepeatsInWeek' in src ? Boolean(src.avoidRepeatsInWeek) : base.avoidRepeatsInWeek,
     noRepeatWeeks,
@@ -3874,6 +4040,7 @@ const CONFIG_KEY_PERMISSIONS: Record<string, PermissionKey[]> = {
   tvDisplay: ['volume_edit', 'schedules_edit', 'users_manage'],
   tvSlideshow: ['tv_show_edit', 'volume_edit', 'schedules_edit', 'users_manage'],
   remoteBellsUrl: ['sounds_manage', 'schedules_edit'],
+  bellFolders: ['sounds_manage', 'schedules_edit'],
   bellRandomizer: ['sounds_manage', 'schedules_edit'],
 };
 
@@ -4246,6 +4413,14 @@ app.post('/api/config', requireAuth, (req: AuthenticatedRequest, res: Response) 
       incoming.remoteBellsUrl = incoming.remoteBellsUrl.trim().slice(0, 500);
     }
 
+    if ('bellFolders' in incoming && incoming.bellFolders !== undefined) {
+      const sanitizedFolders = sanitizeBellFolders(incoming.bellFolders);
+      if (!sanitizedFolders) {
+        return res.status(400).json({ success: false, error: 'Nieprawidłowy format katalogów dzwonków.' });
+      }
+      incoming.bellFolders = sanitizedFolders;
+    }
+
     if ('bellRandomizer' in incoming && incoming.bellRandomizer !== undefined) {
       const sanitizedRand = sanitizeBellRandomizerConfig(incoming.bellRandomizer);
       if (!sanitizedRand) {
@@ -4334,6 +4509,7 @@ app.post('/api/config', requireAuth, (req: AuthenticatedRequest, res: Response) 
         tvDisplay: 'Wygląd ekranu TV',
         tvSlideshow: 'Pokaz slajdów TV',
         remoteBellsUrl: 'Adres katalogu dzwonków WWW',
+        bellFolders: 'Katalogi dzwonków',
         bellRandomizer: 'Ustawienia losowania dzwonków',
       };
       const uniqueSections = Array.from(
@@ -4449,39 +4625,328 @@ app.get('/api/sounds', requireAuth, (_req: Request, res: Response) => {
   res.json({
     presets,
     custom: customSounds,
+    folders: getBellFolders(),
   });
 });
 
-// 6. Upload custom sound (Protected)
-app.post('/api/sounds/upload', requireAnyPermission(['sounds_manage']), (req: Request, res: Response) => {
+// 5a. Custom Bell Folders CRUD & Sound Assignment (Protected)
+app.get('/api/sounds/folders', requireAuth, (_req: Request, res: Response) => {
+  res.json({ success: true, folders: getBellFolders() });
+});
+
+app.post('/api/sounds/folders', requireAnyPermission(['sounds_manage']), (req: Request, res: Response) => {
   try {
-    const { name, musicalKey = 'Własny', description = 'Własne nagranie szkolne', base64Data, filename } = req.body;
-    if (!name || !base64Data) {
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 80) : '';
+    const description =
+      typeof req.body?.description === 'string' ? req.body.description.trim().slice(0, 200) : '';
+    if (!name) {
+      return res.status(400).json({ success: false, error: 'Podaj nazwę katalogu dzwonków.' });
+    }
+    const folders = [...getBellFolders()];
+    if (folders.some((f) => f.name.toLowerCase() === name.toLowerCase())) {
+      return res.status(400).json({ success: false, error: `Katalog o nazwie "${name}" już istnieje.` });
+    }
+    const newFolder: BellFolder = {
+      id: `folder_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      name,
+      description,
+      createdAt: new Date().toISOString(),
+    };
+    folders.push(newFolder);
+    config.bellFolders = folders;
+    fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
+
+    appendHistoryEvent({
+      idPrefix: 'fld_add',
+      bellType: 'settings_change',
+      title: `Dodano katalog dzwonków: ${name}`,
+      soundName: name,
+      status: 'simulated',
+      details: description || 'Nowy katalog własnych dzwonków',
+      username: getRequestActor(req),
+    });
+
+    res.json({ success: true, folder: newFolder, folders });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Błąd tworzenia katalogu.' });
+  }
+});
+
+app.patch('/api/sounds/folders/:id', requireAnyPermission(['sounds_manage']), (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const folders = [...getBellFolders()];
+    const idx = folders.findIndex((f) => f.id === id);
+    if (idx === -1) {
+      return res.status(404).json({ success: false, error: 'Nie znaleziono katalogu.' });
+    }
+    const nextName =
+      typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 80) : folders[idx].name;
+    if (!nextName) {
+      return res.status(400).json({ success: false, error: 'Nazwa katalogu nie może być pusta.' });
+    }
+    if (folders.some((f, i) => i !== idx && f.name.toLowerCase() === nextName.toLowerCase())) {
+      return res.status(400).json({ success: false, error: `Katalog o nazwie "${nextName}" już istnieje.` });
+    }
+    const nextDesc =
+      typeof req.body?.description === 'string'
+        ? req.body.description.trim().slice(0, 200)
+        : folders[idx].description || '';
+
+    const prevName = folders[idx].name;
+    folders[idx] = {
+      ...folders[idx],
+      name: nextName,
+      description: nextDesc,
+    };
+    config.bellFolders = folders;
+    fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
+
+    appendHistoryEvent({
+      idPrefix: 'fld_upd',
+      bellType: 'settings_change',
+      title: `Zmieniono katalog dzwonków: ${nextName}`,
+      soundName: nextName,
+      status: 'simulated',
+      details: prevName !== nextName ? `${prevName} → ${nextName}` : 'Zaktualizowano opis katalogu',
+      username: getRequestActor(req),
+    });
+
+    res.json({ success: true, folder: folders[idx], folders });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Błąd edycji katalogu.' });
+  }
+});
+
+app.delete('/api/sounds/folders/:id', requireAnyPermission(['sounds_manage']), (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const folders = [...getBellFolders()];
+    const idx = folders.findIndex((f) => f.id === id);
+    if (idx === -1) {
+      return res.status(404).json({ success: false, error: 'Nie znaleziono katalogu.' });
+    }
+    const targetFolder = folders[idx];
+    const deleteSounds = req.body?.deleteSounds === true || req.query?.deleteSounds === 'true';
+
+    folders.splice(idx, 1);
+    config.bellFolders = folders;
+
+    let affectedCount = 0;
+    if (deleteSounds) {
+      const kept: SoundTrack[] = [];
+      for (const s of customSounds) {
+        if (s.folderId === id) {
+          affectedCount++;
+          if (s.filename) {
+            const p = path.resolve(SOUNDS_DIR, path.basename(s.filename));
+            if (p.startsWith(SOUNDS_DIR + path.sep) && fs.existsSync(p)) {
+              try {
+                fs.unlinkSync(p);
+              } catch {}
+            }
+          }
+        } else {
+          kept.push(s);
+        }
+      }
+      customSounds = kept;
+      fs.writeFileSync(CUSTOM_SOUNDS_FILE, JSON.stringify(customSounds, null, 2));
+      cleanupInvalidRandomizerAssignments();
+    } else {
+      customSounds = customSounds.map((s) => {
+        if (s.folderId === id) {
+          affectedCount++;
+          return { ...s, folderId: null };
+        }
+        return s;
+      });
+      if (affectedCount > 0) {
+        fs.writeFileSync(CUSTOM_SOUNDS_FILE, JSON.stringify(customSounds, null, 2));
+      }
+    }
+
+    if (config.bellRandomizer?.sourceFolderId === id) {
+      config.bellRandomizer = {
+        ...getBellRandomizerConfig(),
+        sourceFolderId: null,
+      };
+    }
+
+    fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
+
+    appendHistoryEvent({
+      idPrefix: 'fld_del',
+      bellType: deleteSounds ? 'file_delete' : 'settings_change',
+      title: `Usunięto katalog dzwonków: ${targetFolder.name}`,
+      soundName: targetFolder.name,
+      status: 'simulated',
+      details: deleteSounds
+        ? `Usunięto również ${affectedCount} plików z katalogu`
+        : `Przeniesiono ${affectedCount} plików do kategorii Bez katalogu`,
+      username: getRequestActor(req),
+    });
+
+    res.json({ success: true, folders, affectedCount, deleteSounds });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Błąd usuwania katalogu.' });
+  }
+});
+
+app.patch('/api/sounds/:id/folder', requireAnyPermission(['sounds_manage']), (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const idx = customSounds.findIndex((s) => s.id === id);
+    if (idx === -1) {
+      return res.status(404).json({ success: false, error: 'Nie znaleziono własnego dźwięku.' });
+    }
+    const rawFolderId = req.body?.folderId;
+    let nextFolderId: string | null = null;
+    if (typeof rawFolderId === 'string' && rawFolderId.trim() && rawFolderId.trim() !== '__uncategorized__') {
+      const valid = resolveValidBellFolderId(rawFolderId);
+      if (!valid) {
+        return res.status(400).json({ success: false, error: 'Wybrany katalog nie istnieje.' });
+      }
+      nextFolderId = valid;
+    }
+    customSounds[idx] = {
+      ...customSounds[idx],
+      folderId: nextFolderId,
+    };
+    fs.writeFileSync(CUSTOM_SOUNDS_FILE, JSON.stringify(customSounds, null, 2));
+
+    appendHistoryEvent({
+      idPrefix: 'snd_fld',
+      bellType: 'user_action',
+      title: `Przeniesiono dzwonek do katalogu: ${findBellFolderNameById(nextFolderId)}`,
+      soundName: customSounds[idx].name,
+      status: 'simulated',
+      details: `Dźwięk: ${customSounds[idx].name} → Katalog: ${findBellFolderNameById(nextFolderId)}`,
+      username: getRequestActor(req),
+    });
+
+    res.json({ success: true, sound: customSounds[idx] });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Błąd przypisania katalogu.' });
+  }
+});
+
+// 6. Upload custom sound (Protected, supports bell folder & optional audio trimming)
+const ALLOWED_UPLOAD_AUDIO_EXTS = new Set(['.mp3', '.wav', '.ogg', '.m4a', '.flac']);
+const MAX_UPLOAD_AUDIO_BYTES = 25 * 1024 * 1024;
+
+app.post('/api/sounds/upload', requireAnyPermission(['sounds_manage']), (req: Request, res: Response) => {
+  let tmpInputPath: string | null = null;
+  try {
+    const {
+      name,
+      musicalKey = 'Własny',
+      description = 'Własne nagranie szkolne',
+      base64Data,
+      filename,
+      folderId,
+      trimStartSeconds,
+      trimEndSeconds,
+      fadeOut = false,
+    } = req.body || {};
+
+    if (typeof name !== 'string' || !name.trim() || typeof base64Data !== 'string' || !base64Data.trim()) {
       return res.status(400).json({ error: 'Brak nazwy lub danych pliku' });
     }
 
-    const ext = path.extname(filename || '.mp3') || '.mp3';
-    const safeExt = ['.mp3', '.wav', '.ogg'].includes(ext.toLowerCase()) ? ext.toLowerCase() : '.mp3';
-    const id = `custom_${Date.now()}`;
-    const targetFileName = `${id}${safeExt}`;
-    const targetPath = path.join(SOUNDS_DIR, targetFileName);
+    const cleanName = name.trim().slice(0, 120);
+    const cleanDesc =
+      typeof description === 'string' && description.trim()
+        ? description.trim().slice(0, 250)
+        : 'Własne nagranie szkolne';
+    const cleanMusicalKey =
+      typeof musicalKey === 'string' && musicalKey.trim() ? musicalKey.trim().slice(0, 60) : 'Własny';
 
-    // Remove data:audio/...;base64, header if present
-    const cleanBase64 = base64Data.replace(/^data:audio\/\w+;base64,/, '');
+    const rawExt = path.extname(typeof filename === 'string' ? filename : '.mp3').toLowerCase();
+    const safeExt = ALLOWED_UPLOAD_AUDIO_EXTS.has(rawExt) ? rawExt : '.mp3';
+
+    let resolvedFolderId: string | null = null;
+    if (typeof folderId === 'string' && folderId.trim() && folderId.trim() !== '__uncategorized__') {
+      resolvedFolderId = resolveValidBellFolderId(folderId);
+      if (!resolvedFolderId) {
+        return res.status(400).json({ error: 'Wybrany katalog dzwonków nie istnieje.' });
+      }
+    }
+
+    // Remove data:...;base64, header if present (handles audio/mpeg, audio/x-wav, audio/mp4, etc.)
+    const cleanBase64 = base64Data.replace(/^data:[^;]+;base64,/, '');
     const buffer = Buffer.from(cleanBase64, 'base64');
-    fs.writeFileSync(targetPath, buffer);
+    if (buffer.length === 0) {
+      return res.status(400).json({ error: 'Przesłany plik audio jest pusty.' });
+    }
+    if (buffer.length > MAX_UPLOAD_AUDIO_BYTES) {
+      return res.status(413).json({ error: 'Plik audio przekracza limit 25 MB.' });
+    }
+
+    const id = `custom_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+    const targetFileName = `${id}${safeExt}`;
+    const targetPath = path.resolve(SOUNDS_DIR, targetFileName);
+    if (!targetPath.startsWith(SOUNDS_DIR + path.sep)) {
+      return res.status(400).json({ error: 'Nieprawidłowa ścieżka zapisu pliku.' });
+    }
+
+    tmpInputPath = path.resolve(SOUNDS_DIR, `.tmp_upload_${id}${safeExt}`);
+    fs.writeFileSync(tmpInputPath, buffer);
+
+    const probedInputDuration = probeAudioDurationSeconds(tmpInputPath);
+    const hasTrimStart = trimStartSeconds !== undefined && trimStartSeconds !== null;
+    const hasTrimEnd = trimEndSeconds !== undefined && trimEndSeconds !== null;
+    const wantsTrim = hasTrimStart || hasTrimEnd || Boolean(fadeOut);
+
+    let trimInfoText = '';
+    if (wantsTrim) {
+      const startSec = hasTrimStart ? Number(trimStartSeconds) : 0;
+      const fallbackEnd = probedInputDuration > 0 ? probedInputDuration : 0;
+      const endSec = hasTrimEnd ? Number(trimEndSeconds) : fallbackEnd;
+
+      if (!Number.isFinite(startSec) || startSec < 0) {
+        return res.status(400).json({ error: 'Nieprawidłowy czas początku przycięcia.' });
+      }
+      if (!Number.isFinite(endSec) || endSec <= startSec) {
+        return res.status(400).json({ error: 'Czas końca przycięcia musi być większy od początku.' });
+      }
+      if (endSec - startSec < 0.3) {
+        return res.status(400).json({ error: 'Przycięty fragment dzwonka musi trwać co najmniej 0.3 s.' });
+      }
+      const clampedEnd =
+        probedInputDuration > 0 ? Math.min(endSec, probedInputDuration + 0.05) : endSec;
+
+      const needsReencode =
+        startSec > 0.05 ||
+        (probedInputDuration > 0 && clampedEnd < probedInputDuration - 0.05) ||
+        Boolean(fadeOut);
+
+      if (needsReencode) {
+        trimAudioFileWithFfmpeg(tmpInputPath, targetPath, safeExt, startSec, clampedEnd, Boolean(fadeOut));
+        trimInfoText = ` | Przycięto: ${startSec.toFixed(1)}s–${clampedEnd.toFixed(1)}s${fadeOut ? ' (wyciszenie końca)' : ''}`;
+      } else {
+        fs.copyFileSync(tmpInputPath, targetPath);
+      }
+    } else {
+      fs.copyFileSync(tmpInputPath, targetPath);
+    }
+
+    const finalDuration = probeAudioDurationSeconds(targetPath) || 4.0;
+    const finalSizeBytes = fs.existsSync(targetPath) ? fs.statSync(targetPath).size : buffer.length;
 
     const newSound: SoundTrack = {
       id,
-      name,
+      name: cleanName,
       category: 'custom',
-      description,
-      musicalKey,
-      durationSeconds: 4.0,
-      tags: ['własny', 'plik szkolny'],
+      description: cleanDesc,
+      musicalKey: cleanMusicalKey,
+      durationSeconds: finalDuration,
+      tags: ['własny', 'plik szkolny', ...(trimInfoText ? ['przycięty'] : [])],
       filename: targetFileName,
       fileUrl: `/sounds/${targetFileName}`,
       isCustom: true,
+      sizeBytes: finalSizeBytes,
+      folderId: resolvedFolderId,
     };
 
     customSounds.push(newSound);
@@ -4490,16 +4955,22 @@ app.post('/api/sounds/upload', requireAnyPermission(['sounds_manage']), (req: Re
     appendHistoryEvent({
       idPrefix: 'snd_add',
       bellType: 'file_add',
-      title: `Dodano plik dźwiękowy: ${name}`,
+      title: `Dodano plik dźwiękowy: ${cleanName}`,
       soundName: filename ? path.basename(filename) : targetFileName,
       status: 'simulated',
-      details: `Zapisano jako: ${targetFileName} (${Math.max(1, Math.round(buffer.length / 1024))} KB)`,
+      details: `Zapisano jako: ${targetFileName} (${Math.max(1, Math.round(finalSizeBytes / 1024))} KB, ${finalDuration.toFixed(1)}s) · Katalog: ${findBellFolderNameById(resolvedFolderId)}${trimInfoText}`,
       username: getRequestActor(req),
     });
 
     res.json({ success: true, sound: newSound });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: err.message || 'Błąd wgrywania pliku audio.' });
+  } finally {
+    if (tmpInputPath && fs.existsSync(tmpInputPath)) {
+      try {
+        fs.unlinkSync(tmpInputPath);
+      } catch {}
+    }
   }
 });
 
@@ -5055,7 +5526,8 @@ async function scanRemoteBellsDirectory(rawUrl: string): Promise<RemoteBellScanR
 
 async function downloadSingleRemoteBell(
   fileUrl: string,
-  remoteFilenameInput?: string
+  remoteFilenameInput?: string,
+  folderId?: string | null
 ): Promise<{ status: 'added' | 'updated'; sound: SoundTrack }> {
   const safeUrlObj = await assertSafePublicHttpUrl(fileUrl);
   const rawName = remoteFilenameInput
@@ -5095,6 +5567,8 @@ async function downloadSingleRemoteBell(
   }
 
   fs.writeFileSync(targetPath, buf);
+  const probedDuration = probeAudioDurationSeconds(targetPath) || 4.0;
+  const validFolderId = resolveValidBellFolderId(folderId);
 
   const existingIdx = customSounds.findIndex(
     (s) =>
@@ -5113,6 +5587,8 @@ async function downloadSingleRemoteBell(
       remoteFilename: rawName,
       syncedFromRemote: true,
       sizeBytes: buf.length,
+      durationSeconds: probedDuration,
+      ...(folderId !== undefined ? { folderId: validFolderId } : {}),
     };
     customSounds[existingIdx] = updatedSound;
     fs.writeFileSync(CUSTOM_SOUNDS_FILE, JSON.stringify(customSounds, null, 2));
@@ -5126,7 +5602,7 @@ async function downloadSingleRemoteBell(
     category: 'custom',
     description: `Pobrany z katalogu WWW (${safeUrlObj.hostname})`,
     musicalKey: `Katalog WWW (${ext.slice(1).toUpperCase()})`,
-    durationSeconds: 4.0,
+    durationSeconds: probedDuration,
     tags: ['katalog WWW', ext.slice(1).toUpperCase()],
     filename: targetFileName,
     fileUrl: `/sounds/${targetFileName}`,
@@ -5135,6 +5611,7 @@ async function downloadSingleRemoteBell(
     remoteUrl: safeUrlObj.toString(),
     remoteFilename: rawName,
     sizeBytes: buf.length,
+    folderId: validFolderId,
   };
   customSounds.push(newSound);
   fs.writeFileSync(CUSTOM_SOUNDS_FILE, JSON.stringify(customSounds, null, 2));
@@ -5217,11 +5694,14 @@ app.post('/api/sounds/remote/download', requireAnyPermission(['sounds_manage']),
     const downloadedNames: string[] = [];
     const failed: { filename: string; error: string }[] = [];
 
+    const targetFolderId =
+      req.body?.folderId !== undefined ? resolveValidBellFolderId(req.body.folderId) : undefined;
+
     for (const item of rawFiles) {
       const fileUrl = typeof item?.url === 'string' ? item.url : '';
       const filename = typeof item?.filename === 'string' ? item.filename : fileUrl;
       try {
-        const outcome = await downloadSingleRemoteBell(fileUrl, filename);
+        const outcome = await downloadSingleRemoteBell(fileUrl, filename, targetFolderId);
         if (outcome.status === 'added') added++;
         else updated++;
         downloadedNames.push(outcome.sound?.name || path.basename(filename));
@@ -5291,13 +5771,16 @@ app.post('/api/sounds/remote/sync', requireAnyPermission(['sounds_manage']), asy
     const removedNames: string[] = [];
     const failed: { filename: string; error: string }[] = [];
 
+    const targetFolderId =
+      req.body?.folderId !== undefined ? resolveValidBellFolderId(req.body.folderId) : undefined;
+
     for (const file of initialScan.files) {
       if (file.alreadyOnController) {
         skippedExisting++;
         continue;
       }
       try {
-        await downloadSingleRemoteBell(file.url, file.filename);
+        await downloadSingleRemoteBell(file.url, file.filename, targetFolderId);
         added++;
         addedNames.push(file.filename);
       } catch (err: any) {
@@ -5395,7 +5878,12 @@ app.post(
       if (pool.length === 0) {
         return res.status(400).json({
           success: false,
-          error: 'Brak dostępnych dzwonków w wybranej puli losowania.',
+          error:
+            randCfg.sourceMode === 'folder'
+              ? !randCfg.sourceFolderId
+                ? 'Wybierz konkretny katalog dzwonków w ustawieniach losowania.'
+                : `Wybrany katalog dzwonków (${findBellFolderNameById(randCfg.sourceFolderId)}) jest pusty — dodaj lub przenieś do niego co najmniej jeden dźwięk.`
+              : 'Brak dostępnych dzwonków w wybranej puli losowania.',
         });
       }
 

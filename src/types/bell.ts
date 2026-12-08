@@ -53,6 +53,13 @@ export interface WeekDayScheduleMapping {
   [dayOfWeek: number]: string; // profileId or '__silent__'
 }
 
+export interface BellFolder {
+  id: string;
+  name: string;
+  description?: string;
+  createdAt: string;
+}
+
 export interface SoundTrack {
   id: string;
   name: string;
@@ -69,6 +76,7 @@ export interface SoundTrack {
   remoteFilename?: string;
   syncedFromRemote?: boolean;
   sizeBytes?: number;
+  folderId?: string | null;
 }
 
 export interface RemoteBellFile {
@@ -99,7 +107,8 @@ export interface BellRandomizerConfig {
   drawDayOfWeek: number; // 0 = Niedziela, 1 = Poniedziałek ... 6 = Sobota
   drawTime: string; // "18:00"
   activeDays: number[]; // e.g. [1,2,3,4,5] lub [1,2,3,4,5,6]
-  sourceMode: 'all_custom' | 'all_sounds' | 'selected_ids';
+  sourceMode: 'all_custom' | 'all_sounds' | 'selected_ids' | 'folder';
+  sourceFolderId?: string | null;
   selectedSoundIds: string[];
   avoidRepeatsInWeek: boolean;
   noRepeatWeeks: number; // 4, 8, 12 lub inna liczba tygodni bez powtórzeń (1..52)
@@ -175,8 +184,9 @@ export interface AppConfig {
   tvDisplay?: TvDisplayConfig;
   // Pokaz slajdów na ekranie TV (zdjęcia, PDF, URL, komunikaty)
   tvSlideshow?: TvSlideshowConfig;
-  // Katalog internetowy dzwonków i losowanie dzienne
+  // Katalog internetowy dzwonków, foldery własne i losowanie dzienne
   remoteBellsUrl?: string;
+  bellFolders?: BellFolder[];
   bellRandomizer?: BellRandomizerConfig;
 }
 
