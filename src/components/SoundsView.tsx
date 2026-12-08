@@ -20,6 +20,8 @@ import {
   Pencil,
   Scissors,
   X,
+  Pause,
+  RotateCcw,
 } from 'lucide-react';
 import {
   AppConfig,
@@ -120,12 +122,21 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
   const [waveformPeaks, setWaveformPeaks] = useState<number[]>([]);
   const [isDecodingAudio, setIsDecodingAudio] = useState<boolean>(false);
   const [trimDecodeNote, setTrimDecodeNote] = useState<string | null>(null);
-  const [isPreviewingTrim, setIsPreviewingTrim] = useState<boolean>(false);
-  const [trimPlayheadSec, setTrimPlayheadSec] = useState<number | null>(null);
+  const [trimPreviewMode, setTrimPreviewMode] = useState<'full' | 'clip' | null>(null);
+  const [trimPlayheadSec, setTrimPlayheadSec] = useState<number>(0);
+  const [isStartCutMarked, setIsStartCutMarked] = useState<boolean>(false);
   const decodedAudioBufferRef = useRef<AudioBuffer | null>(null);
   const trimAudioCtxRef = useRef<AudioContext | null>(null);
   const trimSourceNodeRef = useRef<AudioBufferSourceNode | null>(null);
   const trimRafRef = useRef<number | null>(null);
+  const trimPlaybackOffsetRef = useRef<number>(0);
+  const trimPlaybackStartedPerfRef = useRef<number>(0);
+  const trimPlaybackEndSecRef = useRef<number>(0);
+  const trimPreviewModeRef = useRef<'full' | 'clip' | null>(null);
+  const isScrubbingWaveformRef = useRef<boolean>(false);
+  const lastScrubSeekMsRef = useRef<number>(0);
+  const trimPlayheadRef = useRef<number>(0);
+  const waveformContainerRef = useRef<HTMLDivElement | null>(null);
 
   // Bell folders state
   const bellFolders: BellFolder[] = useMemo(
@@ -220,7 +231,30 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
     });
   }, [config.bellRandomizer]);
 
-  const stopTrimPreview = () => {
+  useEffect(() => {
+    trimPlayheadRef.current = trimPlayheadSec;
+  }, [trimPlayheadSec]);
+
+  const formatAudioTime = (sec: number): string => {
+    const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
+    const mins = Math.floor(safe / 60);
+    const rem = safe - mins * 60;
+    const wholeSec = Math.floor(rem);
+    const tenths = Math.floor((rem - wholeSec) * 10);
+    return `${mins}:${String(wholeSec).padStart(2, '0')}.${tenths}`;
+  };
+
+  const getLivePlayheadSec = (): number => {
+    if (trimPreviewModeRef.current !== null && !isScrubbingWaveformRef.current) {
+      const elapsed = (performance.now() - trimPlaybackStartedPerfRef.current) / 1000;
+      const limit = trimTotalDuration || trimPlaybackEndSecRef.current || 0;
+      return Math.max(0, Math.min(limit, trimPlaybackOffsetRef.current + elapsed));
+    }
+    return trimPlayheadRef.current;
+  };
+
+  const stopTrimPreview = (keepPosition: boolean = true) => {
+    const lastLivePos = getLivePlayheadSec();
     if (trimRafRef.current !== null) {
       cancelAnimationFrame(trimRafRef.current);
       trimRafRef.current = null;
@@ -238,13 +272,20 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
       } catch {}
       trimAudioCtxRef.current = null;
     }
-    setIsPreviewingTrim(false);
-    setTrimPlayheadSec(null);
+    trimPreviewModeRef.current = null;
+    setTrimPreviewMode(null);
+    if (keepPosition) {
+      setTrimPlayheadSec(lastLivePos);
+      trimPlayheadRef.current = lastLivePos;
+    } else {
+      setTrimPlayheadSec(0);
+      trimPlayheadRef.current = 0;
+    }
   };
 
   useEffect(() => {
     return () => {
-      stopTrimPreview();
+      stopTrimPreview(false);
       if (remoteAudioRef.current) {
         remoteAudioRef.current.pause();
         remoteAudioRef.current = null;
@@ -663,7 +704,8 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
 
-    stopTrimPreview();
+    stopTrimPreview(false);
+    setIsStartCutMarked(false);
     setUploadMsg(null);
     setTrimDecodeNote(null);
 
@@ -687,6 +729,8 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
     setTrimTotalDuration(0);
     setTrimStart(0);
     setTrimEnd(0);
+    setTrimPlayheadSec(0);
+    trimPlayheadRef.current = 0;
     try {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       const ctx = new AudioCtx();
@@ -726,68 +770,223 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
     }
   };
 
-  const handleToggleTrimPreview = async () => {
-    if (isPreviewingTrim) {
-      stopTrimPreview();
-      return;
-    }
+  const startTrimAudioAt = async (
+    requestedOffsetSec: number,
+    mode: 'full' | 'clip',
+    overrideStartSec?: number,
+    overrideEndSec?: number
+  ) => {
     const audioBuf = decodedAudioBufferRef.current;
-    if (!audioBuf || trimEnd <= trimStart) return;
+    if (!audioBuf) return;
+
+    const totalDur = trimTotalDuration > 0 ? trimTotalDuration : audioBuf.duration;
+    const effStart = overrideStartSec ?? trimStart;
+    const effEnd = overrideEndSec ?? trimEnd;
+    const endLimit =
+      mode === 'clip'
+        ? Math.min(totalDur, Math.max(effStart + 0.3, effEnd))
+        : totalDur;
+
+    let safeOffset = Math.max(0, requestedOffsetSec);
+    if (mode === 'clip') {
+      if (safeOffset < effStart || safeOffset >= endLimit - 0.05) {
+        safeOffset = effStart;
+      }
+    } else if (safeOffset >= endLimit - 0.05) {
+      safeOffset = 0;
+    }
+
+    const playDuration = Math.max(0.05, endLimit - safeOffset);
 
     bellPlayer.stop();
     setActivePlayingId(null);
     stopRemotePreview();
 
     try {
+      if (trimRafRef.current !== null) {
+        cancelAnimationFrame(trimRafRef.current);
+        trimRafRef.current = null;
+      }
+      if (trimSourceNodeRef.current) {
+        try {
+          trimSourceNodeRef.current.onended = null;
+          trimSourceNodeRef.current.stop();
+        } catch {}
+        trimSourceNodeRef.current = null;
+      }
+
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      const ctx = new AudioCtx();
-      trimAudioCtxRef.current = ctx;
+      let ctx = trimAudioCtxRef.current;
+      if (!ctx || ctx.state === 'closed') {
+        ctx = new AudioCtx();
+        trimAudioCtxRef.current = ctx;
+      } else if (ctx.state === 'suspended') {
+        await ctx.resume().catch(() => {});
+      }
 
       const src = ctx.createBufferSource();
       src.buffer = audioBuf;
 
       const gain = ctx.createGain();
-      const clipDuration = Math.max(0.3, trimEnd - trimStart);
       const now = ctx.currentTime;
       gain.gain.setValueAtTime(0.9, now);
-      if (trimFadeOut && clipDuration >= 1.5) {
-        const fadeLen = Math.min(1.0, clipDuration * 0.35);
-        gain.gain.setValueAtTime(0.9, now + clipDuration - fadeLen);
-        gain.gain.linearRampToValueAtTime(0.001, now + clipDuration);
+      if (mode === 'clip' && trimFadeOut && (effEnd - effStart) >= 1.5) {
+        const fadeLen = Math.min(1.0, (effEnd - effStart) * 0.35);
+        const fadeAtAbs = endLimit - fadeLen;
+        if (fadeAtAbs > safeOffset) {
+          gain.gain.setValueAtTime(0.9, now + (fadeAtAbs - safeOffset));
+          gain.gain.linearRampToValueAtTime(0.001, now + playDuration);
+        } else {
+          gain.gain.linearRampToValueAtTime(0.001, now + playDuration);
+        }
       }
 
       src.connect(gain);
       gain.connect(ctx.destination);
       trimSourceNodeRef.current = src;
-      setIsPreviewingTrim(true);
-      setTrimPlayheadSec(trimStart);
+      trimPlaybackOffsetRef.current = safeOffset;
+      trimPlaybackStartedPerfRef.current = performance.now();
+      trimPlaybackEndSecRef.current = endLimit;
+      trimPreviewModeRef.current = mode;
 
-      const startedPerf = performance.now();
+      setTrimPreviewMode(mode);
+      setTrimPlayheadSec(safeOffset);
+      trimPlayheadRef.current = safeOffset;
+
       const updateHead = () => {
-        const elapsed = (performance.now() - startedPerf) / 1000;
-        if (elapsed >= clipDuration) {
-          setTrimPlayheadSec(null);
-          return;
+        if (trimPreviewModeRef.current === null) return;
+        if (!isScrubbingWaveformRef.current) {
+          const elapsed = (performance.now() - trimPlaybackStartedPerfRef.current) / 1000;
+          const pos = Math.min(trimPlaybackEndSecRef.current, trimPlaybackOffsetRef.current + elapsed);
+          setTrimPlayheadSec(pos);
+          trimPlayheadRef.current = pos;
         }
-        setTrimPlayheadSec(trimStart + elapsed);
         trimRafRef.current = requestAnimationFrame(updateHead);
       };
       trimRafRef.current = requestAnimationFrame(updateHead);
 
       src.onended = () => {
-        stopTrimPreview();
+        if (trimSourceNodeRef.current === src) {
+          const resetTo = mode === 'clip' ? effStart : 0;
+          if (trimRafRef.current !== null) {
+            cancelAnimationFrame(trimRafRef.current);
+            trimRafRef.current = null;
+          }
+          trimSourceNodeRef.current = null;
+          trimPreviewModeRef.current = null;
+          setTrimPreviewMode(null);
+          setTrimPlayheadSec(resetTo);
+          trimPlayheadRef.current = resetTo;
+        }
       };
-      src.start(0, trimStart, clipDuration);
+
+      src.start(0, safeOffset, playDuration);
     } catch {
-      stopTrimPreview();
+      stopTrimPreview(true);
     }
+  };
+
+  const handleToggleFullPreview = async () => {
+    if (trimPreviewMode === 'full') {
+      stopTrimPreview(true);
+      return;
+    }
+    await startTrimAudioAt(trimPlayheadRef.current, 'full');
+  };
+
+  const handleToggleTrimPreview = async () => {
+    if (trimPreviewMode === 'clip') {
+      stopTrimPreview(true);
+      return;
+    }
+    if (trimEnd <= trimStart) return;
+    await startTrimAudioAt(trimStart, 'clip');
+  };
+
+  const handleSeekTrimAudio = (targetSec: number, shouldResumeAudio: boolean) => {
+    if (trimTotalDuration <= 0) return;
+    const clamped = Math.max(0, Math.min(trimTotalDuration, Math.round(targetSec * 100) / 100));
+    setTrimPlayheadSec(clamped);
+    trimPlayheadRef.current = clamped;
+
+    const activeMode = trimPreviewModeRef.current;
+    if (activeMode !== null) {
+      const nextMode: 'full' | 'clip' =
+        activeMode === 'clip' && (clamped < trimStart || clamped >= trimEnd - 0.1)
+          ? 'full'
+          : activeMode;
+      const nowMs = performance.now();
+      if (shouldResumeAudio || nowMs - lastScrubSeekMsRef.current >= 90) {
+        lastScrubSeekMsRef.current = nowMs;
+        void startTrimAudioAt(clamped, nextMode);
+      }
+    }
+  };
+
+  const getSecFromPointerEvent = (clientX: number): number => {
+    const el = waveformContainerRef.current;
+    if (!el || trimTotalDuration <= 0) return 0;
+    const rect = el.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+    return Math.round(ratio * trimTotalDuration * 100) / 100;
+  };
+
+  const handleWaveformPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (trimTotalDuration <= 0) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    isScrubbingWaveformRef.current = true;
+    const sec = getSecFromPointerEvent(e.clientX);
+    handleSeekTrimAudio(sec, false);
+  };
+
+  const handleWaveformPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isScrubbingWaveformRef.current) return;
+    const sec = getSecFromPointerEvent(e.clientX);
+    handleSeekTrimAudio(sec, false);
+  };
+
+  const handleWaveformPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isScrubbingWaveformRef.current) return;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {}
+    isScrubbingWaveformRef.current = false;
+    const sec = getSecFromPointerEvent(e.clientX);
+    handleSeekTrimAudio(sec, true);
+  };
+
+  const handleMarkStartCutHere = () => {
+    if (trimTotalDuration <= 0) return;
+    const cur = Math.round(getLivePlayheadSec() * 100) / 100;
+    const clampedStart = Math.max(0, Math.min(Math.max(0, trimTotalDuration - 0.3), cur));
+    setTrimStart(clampedStart);
+    setIsStartCutMarked(true);
+
+    // Ensure trimEnd stays past the newly marked start while user listens for end point
+    if (trimEnd <= clampedStart + 0.3 || trimPreviewModeRef.current === 'clip') {
+      const nextEnd = trimTotalDuration;
+      setTrimEnd(nextEnd);
+      if (trimPreviewModeRef.current === 'clip') {
+        void startTrimAudioAt(clampedStart, 'full', clampedStart, nextEnd);
+      }
+    }
+  };
+
+  const handleMarkEndCutHere = () => {
+    if (trimTotalDuration <= 0) return;
+    const cur = Math.round(getLivePlayheadSec() * 100) / 100;
+    const minEnd = Math.min(trimTotalDuration, trimStart + 0.3);
+    const clampedEnd = Math.max(minEnd, Math.min(trimTotalDuration, cur));
+    setTrimEnd(clampedEnd);
+    setIsStartCutMarked(false);
   };
 
   const handleUploadSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!fileData || !uploadName.trim()) return;
 
-    stopTrimPreview();
+    stopTrimPreview(false);
+    setIsStartCutMarked(false);
     setUploadMsg(null);
 
     const hasValidTrimRange = trimEnd > trimStart && (trimEnd - trimStart) >= 0.3;
@@ -827,6 +1026,8 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
       setTrimTotalDuration(0);
       setTrimStart(0);
       setTrimEnd(0);
+      setTrimPlayheadSec(0);
+      trimPlayheadRef.current = 0;
       setTrimFadeOut(false);
       setTrimDecodeNote(null);
       setUploadName('');
@@ -2578,54 +2779,206 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
                   </div>
                 ) : waveformPeaks.length > 0 && trimTotalDuration > 0 ? (
                   <>
-                    {/* Waveform Visualization */}
-                    <div
-                      className="relative h-16 bg-slate-950 border border-slate-800 rounded-lg px-1.5 py-2 flex items-center gap-[2px] cursor-pointer select-none overflow-hidden"
-                      title="Kliknij na fali, aby ustawić bliższy znacznik (Początek lub Koniec)"
-                      onClick={(e) => {
-                        const rect = e.currentTarget.getBoundingClientRect();
-                        const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-                        const clickedSec = Math.round(ratio * trimTotalDuration * 10) / 10;
-                        if (Math.abs(clickedSec - trimStart) <= Math.abs(clickedSec - trimEnd)) {
-                          setTrimStart(Math.min(clickedSec, Math.max(0, trimEnd - 0.3)));
-                        } else {
-                          setTrimEnd(Math.max(clickedSec, Math.min(trimTotalDuration, trimStart + 0.3)));
-                        }
-                      }}
-                    >
-                      {waveformPeaks.map((peak, idx) => {
-                        const barSec = ((idx + 0.5) / waveformPeaks.length) * trimTotalDuration;
-                        const inRange = barSec >= trimStart && barSec <= trimEnd;
-                        return (
-                          <div
-                            key={idx}
-                            className={`flex-1 rounded-full transition-colors ${
-                              inRange ? 'bg-amber-400' : 'bg-slate-700/45'
-                            }`}
-                            style={{ height: `${Math.round(peak * 100)}%` }}
-                          />
-                        );
-                      })}
+                    {/* Live Current Time & Marked Range Readout */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-[11px]">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`inline-block w-2 h-2 rounded-full ${
+                            trimPreviewMode !== null ? 'bg-emerald-400 animate-pulse' : 'bg-slate-600'
+                          }`}
+                        />
+                        <span className="text-slate-400">Aktualny czas:</span>
+                        <span className="font-mono font-bold text-emerald-300 text-xs">
+                          {formatAudioTime(trimPlayheadSec)}
+                        </span>
+                        <span className="font-mono text-slate-500">
+                          / {formatAudioTime(trimTotalDuration)}
+                        </span>
+                      </div>
 
-                      {/* Playhead indicator */}
-                      {trimPlayheadSec !== null && trimTotalDuration > 0 && (
+                      <div className="font-mono text-[10px] text-slate-300">
+                        Wycinek:{' '}
+                        <span className="text-amber-300 font-semibold">
+                          {formatAudioTime(trimStart)}
+                        </span>
+                        {' – '}
+                        <span className="text-sky-300 font-semibold">
+                          {formatAudioTime(trimEnd)}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Draggable Waveform Visualization */}
+                    <div className="space-y-1">
+                      <div
+                        ref={waveformContainerRef}
+                        onPointerDown={handleWaveformPointerDown}
+                        onPointerMove={handleWaveformPointerMove}
+                        onPointerUp={handleWaveformPointerUp}
+                        onPointerCancel={handleWaveformPointerUp}
+                        className="relative h-16 bg-slate-950 border border-slate-800 rounded-lg px-1.5 py-2 flex items-center gap-[2px] cursor-ew-resize select-none touch-none overflow-hidden"
+                        title="Kliknij lub przeciągnij po fali, aby przewinąć odsłuch"
+                      >
+                        {waveformPeaks.map((peak, idx) => {
+                          const barSec = ((idx + 0.5) / waveformPeaks.length) * trimTotalDuration;
+                          const inRange = barSec >= trimStart && barSec <= trimEnd;
+                          return (
+                            <div
+                              key={idx}
+                              className={`flex-1 rounded-full transition-colors pointer-events-none ${
+                                inRange ? 'bg-amber-400' : 'bg-slate-700/45'
+                              }`}
+                              style={{ height: `${Math.round(peak * 100)}%` }}
+                            />
+                          );
+                        })}
+
+                        {/* Cut Start Marker Line */}
                         <div
-                          className="absolute top-0 bottom-0 w-0.5 bg-emerald-400 pointer-events-none"
+                          className="absolute top-0 bottom-0 w-0.5 bg-amber-300/80 pointer-events-none"
+                          style={{
+                            left: `${Math.max(0, Math.min(100, (trimStart / trimTotalDuration) * 100))}%`,
+                          }}
+                        />
+
+                        {/* Cut End Marker Line */}
+                        <div
+                          className="absolute top-0 bottom-0 w-0.5 bg-sky-400/80 pointer-events-none"
+                          style={{
+                            left: `${Math.max(0, Math.min(100, (trimEnd / trimTotalDuration) * 100))}%`,
+                          }}
+                        />
+
+                        {/* Live Scrub / Playback Playhead */}
+                        <div
+                          className="absolute top-0 bottom-0 w-0.5 bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)] pointer-events-none"
                           style={{
                             left: `${Math.max(0, Math.min(100, (trimPlayheadSec / trimTotalDuration) * 100))}%`,
                           }}
+                        >
+                          <div className="w-2.5 h-2.5 -ml-[4px] -mt-0.5 rounded-full bg-emerald-400 border border-slate-950" />
+                        </div>
+                      </div>
+
+                      {/* Playback Scrub Slider */}
+                      <div className="flex items-center gap-2 text-[10px] text-slate-400">
+                        <span className="shrink-0">Przewijanie:</span>
+                        <input
+                          type="range"
+                          min={0}
+                          max={trimTotalDuration}
+                          step={0.05}
+                          value={Math.min(trimTotalDuration, trimPlayheadSec)}
+                          onPointerDown={() => {
+                            isScrubbingWaveformRef.current = true;
+                          }}
+                          onChange={(e) => {
+                            const val = parseFloat(e.target.value);
+                            handleSeekTrimAudio(val, false);
+                          }}
+                          onPointerUp={(e) => {
+                            isScrubbingWaveformRef.current = false;
+                            const val = parseFloat(e.currentTarget.value);
+                            handleSeekTrimAudio(val, true);
+                          }}
+                          onPointerCancel={() => {
+                            isScrubbingWaveformRef.current = false;
+                          }}
+                          aria-label="Przewijanie pozycji odtwarzania"
+                          className="flex-1 accent-emerald-400 cursor-pointer h-1.5"
                         />
+                      </div>
+                    </div>
+
+                    {/* Transport & Live Start/End Cut Here Buttons */}
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={handleToggleFullPreview}
+                        className={`px-3 py-1.5 rounded-lg font-semibold text-xs flex items-center gap-1.5 cursor-pointer transition-colors ${
+                          trimPreviewMode === 'full'
+                            ? 'bg-rose-500 hover:bg-rose-400 text-white'
+                            : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
+                        }`}
+                      >
+                        {trimPreviewMode === 'full' ? (
+                          <>
+                            <Pause className="w-3.5 h-3.5" />
+                            <span>Pauza</span>
+                          </>
+                        ) : (
+                          <>
+                            <Play className="w-3.5 h-3.5 fill-current" />
+                            <span>Odsłuchaj (od pozycji)</span>
+                          </>
+                        )}
+                      </button>
+
+                      {!isStartCutMarked ? (
+                        <button
+                          type="button"
+                          onClick={handleMarkStartCutHere}
+                          className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-xs flex items-center gap-1.5 cursor-pointer transition-colors shadow-sm"
+                          title="Ustaw początek przycięcia w aktualnym momencie odsłuchu"
+                        >
+                          <Scissors className="w-3.5 h-3.5" />
+                          <span>Start cut here</span>
+                        </button>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={handleMarkEndCutHere}
+                            className="px-3 py-1.5 rounded-lg bg-sky-400 hover:bg-sky-300 text-slate-950 font-bold text-xs flex items-center gap-1.5 cursor-pointer transition-colors shadow-sm animate-pulse"
+                            title="Ustaw koniec przycięcia w aktualnym momencie odsłuchu"
+                          >
+                            <Scissors className="w-3.5 h-3.5" />
+                            <span>End cut here</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleMarkStartCutHere}
+                            title="Przenieś początek w bieżące miejsce"
+                            className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-amber-300 cursor-pointer"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                          </button>
+                        </>
                       )}
+
+                      <button
+                        type="button"
+                        onClick={handleToggleTrimPreview}
+                        disabled={trimEnd - trimStart < 0.3}
+                        className={`ml-auto px-3 py-1.5 rounded-lg font-semibold text-xs flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-40 ${
+                          trimPreviewMode === 'clip'
+                            ? 'bg-rose-500 hover:bg-rose-400 text-white'
+                            : 'bg-slate-800 hover:bg-slate-700 border border-slate-600 text-amber-300'
+                        }`}
+                      >
+                        {trimPreviewMode === 'clip' ? (
+                          <>
+                            <Square className="w-3 h-3" />
+                            <span>Zatrzymaj wycinek</span>
+                          </>
+                        ) : (
+                          <>
+                            <Play className="w-3 h-3 fill-current" />
+                            <span>Odsłuchaj wycinek</span>
+                          </>
+                        )}
+                      </button>
                     </div>
 
                     {/* Quick Duration Presets */}
-                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] pt-1 border-t border-slate-800/80">
                       <span className="text-slate-400 mr-1">Szybko:</span>
                       <button
                         type="button"
                         onClick={() => {
                           setTrimStart(0);
                           setTrimEnd(trimTotalDuration);
+                          setIsStartCutMarked(false);
                         }}
                         className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
                       >
@@ -2638,6 +2991,7 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
                           onClick={() => {
                             const nextEnd = Math.min(trimTotalDuration, Math.round((trimStart + sec) * 10) / 10);
                             setTrimEnd(Math.max(Math.min(trimTotalDuration, trimStart + 0.5), nextEnd));
+                            setIsStartCutMarked(false);
                           }}
                           className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-amber-300 cursor-pointer"
                         >
@@ -2684,7 +3038,7 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
                       <div>
                         <div className="flex items-center justify-between text-[11px] text-slate-300 mb-1">
                           <span>Koniec (Do):</span>
-                          <span className="font-mono text-amber-300">{trimEnd.toFixed(1)}s</span>
+                          <span className="font-mono text-sky-300">{trimEnd.toFixed(1)}s</span>
                         </div>
                         <input
                           type="range"
@@ -2696,7 +3050,7 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
                             const val = parseFloat(e.target.value);
                             setTrimEnd(Math.max(val, Math.min(trimTotalDuration, trimStart + 0.3)));
                           }}
-                          className="w-full accent-amber-400 cursor-pointer"
+                          className="w-full accent-sky-400 cursor-pointer"
                         />
                         <input
                           type="number"
@@ -2725,29 +3079,6 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
                         />
                         <span>Wyciszenie na końcu (Fade-out 1s)</span>
                       </label>
-
-                      <button
-                        type="button"
-                        onClick={handleToggleTrimPreview}
-                        disabled={trimEnd - trimStart < 0.3}
-                        className={`px-3 py-1 rounded-lg font-semibold text-xs flex items-center gap-1.5 cursor-pointer transition-colors ${
-                          isPreviewingTrim
-                            ? 'bg-rose-500 hover:bg-rose-400 text-white'
-                            : 'bg-slate-800 hover:bg-slate-700 border border-slate-600 text-amber-300'
-                        }`}
-                      >
-                        {isPreviewingTrim ? (
-                          <>
-                            <Square className="w-3 h-3" />
-                            <span>Zatrzymaj odsłuch</span>
-                          </>
-                        ) : (
-                          <>
-                            <Play className="w-3 h-3 fill-current" />
-                            <span>Odsłuchaj fragment</span>
-                          </>
-                        )}
-                      </button>
                     </div>
                   </>
                 ) : (
