@@ -237,11 +237,12 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
 
   const formatAudioTime = (sec: number): string => {
     const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
-    const mins = Math.floor(safe / 60);
-    const rem = safe - mins * 60;
-    const wholeSec = Math.floor(rem);
-    const tenths = Math.floor((rem - wholeSec) * 10);
-    return `${mins}:${String(wholeSec).padStart(2, '0')}.${tenths}`;
+    const totalHundredths = Math.round(safe * 100);
+    const mins = Math.floor(totalHundredths / 6000);
+    const remHundredths = totalHundredths % 6000;
+    const wholeSec = Math.floor(remHundredths / 100);
+    const hundredths = remHundredths % 100;
+    return `${mins}:${String(wholeSec).padStart(2, '0')}.${String(hundredths).padStart(2, '0')}`;
   };
 
   const getLivePlayheadSec = (): number => {
@@ -2766,9 +2767,9 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
                     <span className="font-mono text-[11px] text-slate-300">
                       Wybrano:{' '}
                       <strong className="text-amber-300">
-                        {Math.max(0, trimEnd - trimStart).toFixed(1)}s
+                        {Math.max(0, trimEnd - trimStart).toFixed(2)}s
                       </strong>{' '}
-                      / {trimTotalDuration.toFixed(1)}s
+                      / {trimTotalDuration.toFixed(2)}s
                     </span>
                   )}
                 </div>
@@ -2867,7 +2868,7 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
                           type="range"
                           min={0}
                           max={trimTotalDuration}
-                          step={0.05}
+                          step={0.01}
                           value={Math.min(trimTotalDuration, trimPlayheadSec)}
                           onPointerDown={() => {
                             isScrubbingWaveformRef.current = true;
@@ -2989,8 +2990,8 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
                           key={sec}
                           type="button"
                           onClick={() => {
-                            const nextEnd = Math.min(trimTotalDuration, Math.round((trimStart + sec) * 10) / 10);
-                            setTrimEnd(Math.max(Math.min(trimTotalDuration, trimStart + 0.5), nextEnd));
+                            const nextEnd = Math.min(trimTotalDuration, Math.round((trimStart + sec) * 100) / 100);
+                            setTrimEnd(Math.max(Math.min(trimTotalDuration, Math.round((trimStart + 0.5) * 100) / 100), nextEnd));
                             setIsStartCutMarked(false);
                           }}
                           className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-amber-300 cursor-pointer"
@@ -3005,30 +3006,32 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
                       <div>
                         <div className="flex items-center justify-between text-[11px] text-slate-300 mb-1">
                           <span>Początek (Od):</span>
-                          <span className="font-mono text-amber-300">{trimStart.toFixed(1)}s</span>
+                          <span className="font-mono text-amber-300">{trimStart.toFixed(2)}s</span>
                         </div>
                         <input
                           type="range"
                           min={0}
-                          max={Math.max(0, trimEnd - 0.3)}
-                          step={0.1}
+                          max={Math.round(Math.max(0, trimEnd - 0.3) * 100) / 100}
+                          step={0.01}
                           value={trimStart}
                           onChange={(e) => {
-                            const val = parseFloat(e.target.value);
-                            setTrimStart(Math.min(val, Math.max(0, trimEnd - 0.3)));
+                            const val = Math.round(parseFloat(e.target.value) * 100) / 100;
+                            setTrimStart(Math.min(val, Math.round(Math.max(0, trimEnd - 0.3) * 100) / 100));
                           }}
                           className="w-full accent-amber-400 cursor-pointer"
                         />
                         <input
                           type="number"
                           min={0}
-                          max={Math.max(0, trimEnd - 0.3)}
-                          step={0.1}
-                          value={Number(trimStart.toFixed(1))}
+                          max={Math.round(Math.max(0, trimEnd - 0.3) * 100) / 100}
+                          step="any"
+                          value={Number(trimStart.toFixed(2))}
                           onChange={(e) => {
                             const val = parseFloat(e.target.value);
                             if (Number.isFinite(val)) {
-                              setTrimStart(Math.max(0, Math.min(val, Math.max(0, trimEnd - 0.3))));
+                              setTrimStart(
+                                Math.round(Math.max(0, Math.min(val, Math.max(0, trimEnd - 0.3))) * 100) / 100
+                              );
                             }
                           }}
                           className="mt-1 w-full px-2 py-1 bg-slate-950 border border-slate-700 rounded text-slate-200 font-mono text-[11px]"
@@ -3038,30 +3041,34 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
                       <div>
                         <div className="flex items-center justify-between text-[11px] text-slate-300 mb-1">
                           <span>Koniec (Do):</span>
-                          <span className="font-mono text-sky-300">{trimEnd.toFixed(1)}s</span>
+                          <span className="font-mono text-sky-300">{trimEnd.toFixed(2)}s</span>
                         </div>
                         <input
                           type="range"
-                          min={Math.min(trimTotalDuration, trimStart + 0.3)}
+                          min={Math.round(Math.min(trimTotalDuration, trimStart + 0.3) * 100) / 100}
                           max={trimTotalDuration}
-                          step={0.1}
+                          step={0.01}
                           value={trimEnd}
                           onChange={(e) => {
-                            const val = parseFloat(e.target.value);
-                            setTrimEnd(Math.max(val, Math.min(trimTotalDuration, trimStart + 0.3)));
+                            const val = Math.round(parseFloat(e.target.value) * 100) / 100;
+                            setTrimEnd(
+                              Math.max(val, Math.round(Math.min(trimTotalDuration, trimStart + 0.3) * 100) / 100)
+                            );
                           }}
                           className="w-full accent-sky-400 cursor-pointer"
                         />
                         <input
                           type="number"
-                          min={Math.min(trimTotalDuration, trimStart + 0.3)}
+                          min={Math.round(Math.min(trimTotalDuration, trimStart + 0.3) * 100) / 100}
                           max={trimTotalDuration}
-                          step={0.1}
-                          value={Number(trimEnd.toFixed(1))}
+                          step="any"
+                          value={Number(trimEnd.toFixed(2))}
                           onChange={(e) => {
                             const val = parseFloat(e.target.value);
                             if (Number.isFinite(val)) {
-                              setTrimEnd(Math.min(trimTotalDuration, Math.max(val, trimStart + 0.3)));
+                              setTrimEnd(
+                                Math.round(Math.min(trimTotalDuration, Math.max(val, trimStart + 0.3)) * 100) / 100
+                              );
                             }
                           }}
                           className="mt-1 w-full px-2 py-1 bg-slate-950 border border-slate-700 rounded text-slate-200 font-mono text-[11px]"
@@ -3090,7 +3097,7 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
                         <input
                           type="number"
                           min={0}
-                          step={0.1}
+                          step="any"
                           value={trimStart}
                           onChange={(e) => setTrimStart(Math.max(0, Number(e.target.value) || 0))}
                           className="w-full px-2 py-1 bg-slate-950 border border-slate-700 rounded text-slate-200 font-mono"
@@ -3101,7 +3108,7 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
                         <input
                           type="number"
                           min={0}
-                          step={0.1}
+                          step="any"
                           value={trimEnd}
                           onChange={(e) => setTrimEnd(Math.max(0, Number(e.target.value) || 0))}
                           className="w-full px-2 py-1 bg-slate-950 border border-slate-700 rounded text-slate-200 font-mono"
