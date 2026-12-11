@@ -304,6 +304,107 @@ export const PRESET_SOUNDS: PresetSoundDef[] = [
       return buffer;
     },
   },
+  {
+    id: 'alarm_fire_siren',
+    name: 'Alarm Przeciwpożarowy (Syrena Ewakuacyjna)',
+    description: 'Wyraźna dwutonowa syrena ewakuacyjna (820/1080 Hz) zaprojektowana do natychmiastowej ewakuacji pożarowej.',
+    musicalKey: 'Syrena 820 / 1080 Hz',
+    durationSeconds: 4.0,
+    tags: ['alarm', 'pożar', 'ewakuacja', 'syrena'],
+    generator: (sr) => {
+      const duration = 4.0;
+      const buffer = new Float32Array(Math.floor(duration * sr));
+      const cycles = 4;
+      const cycleSec = duration / cycles;
+      for (let i = 0; i < buffer.length; i++) {
+        const t = i / sr;
+        const pos = t % cycleSec;
+        const half = cycleSec * 0.5;
+        const isHigh = pos < half;
+        const freq = isHigh ? 1080 : 820;
+        const localT = isHigh ? pos : pos - half;
+        const edgeFade = Math.min(1, localT / 0.015, (half - localT) / 0.015);
+        const masterFade = Math.min(1, t / 0.03, (duration - t) / 0.05);
+        const carrier = 0.72 * Math.sin(2 * Math.PI * freq * t) + 0.22 * Math.sin(2 * Math.PI * freq * 2 * t);
+        buffer[i] = carrier * 0.65 * Math.max(0, edgeFade) * Math.max(0, masterFade);
+      }
+      return buffer;
+    },
+  },
+  {
+    id: 'alarm_air_raid_siren',
+    name: 'Nalot z Powietrza (Syrena Modulowana)',
+    description: 'Klasyczna syrena obrony cywilnej o modulowanej częstotliwości (wzrost i opadanie tonu) dla alarmu z powietrza.',
+    musicalKey: 'Syrena modulowana 300–760 Hz',
+    durationSeconds: 4.8,
+    tags: ['alarm', 'nalot', 'obrona cywilna', 'syrena'],
+    generator: (sr) => {
+      const duration = 4.8;
+      const buffer = new Float32Array(Math.floor(duration * sr));
+      let phase = 0;
+      for (let i = 0; i < buffer.length; i++) {
+        const t = i / sr;
+        const cyclePhase = (t % 2.4) / 2.4;
+        // Smooth rise then fall sweep
+        const sweep = 0.5 * (1 - Math.cos(2 * Math.PI * cyclePhase));
+        const freq = 310 + 450 * sweep;
+        phase += (2 * Math.PI * freq) / sr;
+        const env = Math.min(1, t / 0.08, (duration - t) / 0.12);
+        const tone = 0.72 * Math.sin(phase) + 0.25 * Math.sin(phase * 2.0) + 0.1 * Math.sin(phase * 3.0);
+        buffer[i] = tone * 0.62 * Math.max(0, env);
+      }
+      return buffer;
+    },
+  },
+  {
+    id: 'alarm_intruder_lockdown',
+    name: 'Napastnik w Szkole (Sygnał Lockdown)',
+    description: 'Stanowczy, pulsujący sygnał blokady (potrójne impulsy dwutonalne) ostrzegający o zagrożeniu wtargnięciem.',
+    musicalKey: 'Lockdown 620 + 930 Hz',
+    durationSeconds: 3.6,
+    tags: ['alarm', 'napastnik', 'lockdown', 'bezpieczeństwo'],
+    generator: (sr) => {
+      const duration = 3.6;
+      const buffer = new Float32Array(Math.floor(duration * sr));
+      const pulseStarts = [0.0, 0.35, 0.7, 1.8, 2.15, 2.5];
+      const pulseLen = 0.22;
+      for (const start of pulseStarts) {
+        const sIdx = Math.floor(start * sr);
+        const eIdx = Math.min(buffer.length, Math.floor((start + pulseLen) * sr));
+        for (let i = sIdx; i < eIdx; i++) {
+          const lt = (i - sIdx) / sr;
+          const env = Math.min(1, lt / 0.012, (pulseLen - lt) / 0.025);
+          const s1 = Math.sin(2 * Math.PI * 620 * lt);
+          const s2 = Math.sin(2 * Math.PI * 930 * lt);
+          buffer[i] += (0.55 * s1 + 0.45 * s2) * 0.65 * Math.max(0, env);
+        }
+      }
+      return buffer;
+    },
+  },
+  {
+    id: 'alarm_all_clear',
+    name: 'Odwołanie Alarmu (Czyste Niebo)',
+    description: 'Ciągły, spokojny sygnał odwołania alarmu oraz harmonijny akord informujący o końcu zagrożenia.',
+    musicalKey: 'C dur (Sygnał ciągły + gong)',
+    durationSeconds: 3.4,
+    tags: ['odwołanie', 'koniec alarmu', 'bezpieczeństwo'],
+    generator: (sr) => {
+      const duration = 3.4;
+      const buffer = new Float32Array(Math.floor(duration * sr));
+      // Steady reassuring tone for 1.8s followed by C major chord chime
+      const steadyEnd = Math.floor(1.85 * sr);
+      for (let i = 0; i < steadyEnd; i++) {
+        const t = i / sr;
+        const env = Math.min(1, t / 0.06, (1.85 - t) / 0.25);
+        buffer[i] += (0.75 * Math.sin(2 * Math.PI * 523.25 * t) + 0.25 * Math.sin(2 * Math.PI * 783.99 * t)) * 0.45 * Math.max(0, env);
+      }
+      addBellNote(buffer, sr, noteToFreq('C5'), 1.75, 1.65, 0.48, 1.8, 'chime');
+      addBellNote(buffer, sr, noteToFreq('E5'), 1.9, 1.5, 0.44, 1.8, 'chime');
+      addBellNote(buffer, sr, noteToFreq('G5'), 2.05, 1.35, 0.44, 1.8, 'chime');
+      return buffer;
+    },
+  },
 ];
 
 // Helper to get raw WAV bytes for a given preset

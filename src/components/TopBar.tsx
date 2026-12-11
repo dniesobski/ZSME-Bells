@@ -57,9 +57,15 @@ export const TopBar: React.FC<TopBarProps> = ({
     };
   }, [actionsOpen]);
 
-  const allNavItems: { id: string; label: string; requiredPerm?: PermissionKey }[] = [
+  const allNavItems: {
+    id: string;
+    label: string;
+    requiredPerm?: PermissionKey;
+    requiredAnyPerms?: PermissionKey[];
+  }[] = [
     { id: 'dashboard', label: 'Pulpit', requiredPerm: 'dashboard_view' },
     { id: 'schedules', label: 'Harmonogram', requiredPerm: 'schedules_edit' },
+    { id: 'alarms', label: 'Alarmy', requiredAnyPerms: ['manual_bell', 'schedules_edit'] },
     { id: 'radio', label: 'Radio', requiredPerm: 'radio_control' },
     { id: 'sounds', label: 'Melodie', requiredPerm: 'sounds_manage' },
     { id: 'calendar', label: 'Kalendarz', requiredPerm: 'calendar_edit' },
@@ -72,9 +78,14 @@ export const TopBar: React.FC<TopBarProps> = ({
     { id: 'account', label: canManageUsers ? 'Konta i Grupy' : 'Moje konto' },
   ];
 
-  const navItems = allNavItems.filter(
-    (item) => !item.requiredPerm || hasPermission(auth, item.requiredPerm)
-  );
+  const navItems = allNavItems.filter((item) => {
+    if (item.requiredAnyPerms && item.requiredAnyPerms.length > 0) {
+      return item.requiredAnyPerms.some((p) => hasPermission(auth, p));
+    }
+    return !item.requiredPerm || hasPermission(auth, item.requiredPerm);
+  });
+
+  const hasActiveAlarm = Boolean(status?.activeAlarm?.active);
 
   const timeText = status?.currentTimeStr || '--:--:--';
 
@@ -108,15 +119,23 @@ export const TopBar: React.FC<TopBarProps> = ({
           <nav className="hidden xl:flex flex-1 min-w-0 items-center justify-center gap-2.5 2xl:gap-4 text-xs 2xl:text-sm font-medium text-slate-300 overflow-x-auto no-scrollbar px-2">
             {navItems.map((item) => {
               const isActive = activeTab === item.id;
+              const isAlarmActive = item.id === 'alarms' && hasActiveAlarm;
               return (
                 <button
                   key={item.id}
                   onClick={() => onTabChange(item.id)}
-                  className={`relative py-1 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                    isActive ? 'text-amber-400 font-semibold' : 'text-slate-400 hover:text-slate-200'
+                  className={`relative py-1 whitespace-nowrap shrink-0 transition-colors cursor-pointer flex items-center gap-1.5 ${
+                    isAlarmActive
+                      ? 'text-rose-400 font-bold'
+                      : isActive
+                      ? 'text-amber-400 font-semibold'
+                      : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  {item.label}
+                  {isAlarmActive && (
+                    <span className="w-2 h-2 rounded-full bg-rose-500 animate-ping shrink-0" />
+                  )}
+                  <span>{item.label}</span>
                   {isActive && (
                     <span className="absolute bottom-0 left-0 right-0 h-0.5 bg-amber-400 rounded-full" />
                   )}
@@ -249,17 +268,23 @@ export const TopBar: React.FC<TopBarProps> = ({
         <div className="xl:hidden flex items-center gap-1.5 sm:gap-2 py-2 overflow-x-auto border-t border-slate-800/60 no-scrollbar">
           {navItems.map((item) => {
             const isActive = activeTab === item.id;
+            const isAlarmActive = item.id === 'alarms' && hasActiveAlarm;
             return (
               <button
                 key={item.id}
                 onClick={() => onTabChange(item.id)}
-                className={`px-2.5 sm:px-3 py-1 text-xs rounded-md whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                  isActive
+                className={`px-2.5 sm:px-3 py-1 text-xs rounded-md whitespace-nowrap shrink-0 transition-colors cursor-pointer flex items-center gap-1.5 ${
+                  isAlarmActive
+                    ? 'bg-rose-600/25 text-rose-300 font-bold border border-rose-500/60'
+                    : isActive
                     ? 'bg-amber-400/15 text-amber-300 font-semibold border border-amber-400/30'
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                {item.label}
+                {isAlarmActive && (
+                  <span className="w-2 h-2 rounded-full bg-rose-500 animate-ping shrink-0" />
+                )}
+                <span>{item.label}</span>
               </button>
             );
           })}

@@ -11,6 +11,8 @@ import { LogsView } from './components/LogsView';
 import { RadioView } from './components/RadioView';
 import { TvDisplayView } from './components/TvDisplayView';
 import { TvShowView } from './components/TvShowView';
+import { AlarmsView } from './components/AlarmsView';
+import { AlarmPanelKioskView } from './components/AlarmPanelKioskView';
 import { LoginView } from './components/LoginView';
 import { AccountView } from './components/AccountView';
 import { ManualBellModal } from './components/ManualBellModal';
@@ -27,15 +29,20 @@ import { INITIAL_CONFIG } from './data/defaultConfig';
 import { PRESET_SOUNDS } from './utils/wavGenerator';
 import { apiFetch, setStoredAuthToken } from './utils/apiClient';
 import { getDefaultTabForPermissions, hasPermission } from './utils/permissions';
-import { KeyRound, ShieldAlert } from 'lucide-react';
+import { AlertOctagon, KeyRound, ShieldAlert, Siren } from 'lucide-react';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<string>(() => {
-    if (
-      typeof window !== 'undefined' &&
-      (window.location.pathname === '/tv' || window.location.search.includes('tv=1'))
-    ) {
-      return 'tv';
+    if (typeof window !== 'undefined') {
+      if (
+        window.location.pathname === '/alarm-panel' ||
+        window.location.search.includes('alarm=1')
+      ) {
+        return 'alarm_panel';
+      }
+      if (window.location.pathname === '/tv' || window.location.search.includes('tv=1')) {
+        return 'tv';
+      }
     }
     return 'dashboard';
   });
@@ -224,7 +231,20 @@ export default function App() {
 
   // Ensure active tab is permitted for the current user's group
   useEffect(() => {
-    if (!auth.authenticated || activeTab === 'tv' || activeTab === 'account') return;
+    if (
+      !auth.authenticated ||
+      activeTab === 'tv' ||
+      activeTab === 'alarm_panel' ||
+      activeTab === 'account'
+    ) {
+      return;
+    }
+    if (activeTab === 'alarms') {
+      if (!hasPermission(auth, 'manual_bell') && !hasPermission(auth, 'schedules_edit')) {
+        setActiveTab(getDefaultTabForPermissions(auth.permissions));
+      }
+      return;
+    }
     const tabPermMap: Record<string, PermissionKey> = {
       dashboard: 'dashboard_view',
       schedules: 'schedules_edit',
@@ -253,9 +273,16 @@ export default function App() {
     return () => clearInterval(tvInterval);
   }, [activeTab, fetchTvData]);
 
-  // Keep URL synced when entering/exiting /tv mode & listen to browser back button
+  // Keep URL synced when entering/exiting /tv or /alarm-panel mode & listen to browser back button
   useEffect(() => {
     const onPopState = () => {
+      if (
+        window.location.pathname === '/alarm-panel' ||
+        window.location.search.includes('alarm=1')
+      ) {
+        setActiveTab('alarm_panel');
+        return;
+      }
       const isTvPath =
         window.location.pathname === '/tv' || window.location.search.includes('tv=1');
       setActiveTab(isTvPath ? 'tv' : 'dashboard');
@@ -264,13 +291,21 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  const handleTabChange = (tab: string) => {
+  const handleTabChange = (tab: string, alarmToken?: string) => {
     setActiveTab(tab);
     if (tab === 'tv') {
       if (window.location.pathname !== '/tv') {
         window.history.pushState({}, '', '/tv');
       }
-    } else if (window.location.pathname === '/tv') {
+    } else if (tab === 'alarm_panel') {
+      const target = alarmToken
+        ? `/alarm-panel?token=${encodeURIComponent(alarmToken)}`
+        : '/alarm-panel';
+      window.history.pushState({}, '', target);
+    } else if (
+      window.location.pathname === '/tv' ||
+      window.location.pathname === '/alarm-panel'
+    ) {
       window.history.pushState({}, '', '/');
     }
   };
@@ -475,7 +510,6 @@ export default function App() {
 
   // Delete Custom Sound
   const handleDeleteCustomSound = async (id: string) => {
-    if (!confirm('Czy na pewno chcesz usunąć ten plik audio?')) return;
     const res = await apiFetch(`/api/sounds/${id}`, { method: 'DELETE' });
     if (res.status === 401) {
       handleUnauthorized();
@@ -490,7 +524,6 @@ export default function App() {
 
   // Clear History
   const handleClearHistory = async () => {
-    if (!confirm('Czy na pewno chcesz wyczyścić historię zdarzeń?')) return;
     const res = await apiFetch('/api/history/clear', { method: 'POST' });
     if (res.status === 401) {
       handleUnauthorized();
@@ -619,7 +652,18 @@ export default function App() {
     }
   };
 
-  // 1. Public fullscreen TV mode ALWAYS works without authentication
+  // 1a. Dedicated RPi 2 Touch Alarm Panel (/alarm-panel)
+  if (activeTab === 'alarm_panel') {
+    return (
+      <AlarmPanelKioskView
+        onExitPanel={() =>
+          handleTabChange(auth.authenticated ? 'alarms' : 'dashboard')
+        }
+      />
+    );
+  }
+
+  // 1b. Public fullscreen TV mode ALWAYS works without authentication
   if (activeTab === 'tv') {
     return (
       <TvDisplayView
@@ -658,7 +702,7 @@ export default function App() {
   const canSounds = hasPermission(auth, 'sounds_manage');
   const canCalendar = hasPermission(auth, 'calendar_edit');
   const canVolume = hasPermission(auth, 'volume_edit');
-  const canTvShow = hasPermission(auth, 'tv_show_edit') || canVolume;
+  const canTvShow = hasPermission(auth, 'tv_show_edit');
   const canDebian = hasPermission(auth, 'debian_view');
   const canTerminal = hasPermission(auth, 'terminal_access');
   const canLogs = hasPermission(auth, 'logs_view');
@@ -729,6 +773,52 @@ export default function App() {
         </div>
       )}
 
+      {/* Active Emergency Alarm Global Banner */}
+      {status?.activeAlarm?.active && (
+        <div className="bg-rose-700 border-b-2 border-rose-300 text-white">
+          <div className="w-full max-w-[1720px] mx-auto px-3 sm:px-6 lg:px-8 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <Siren className="w-5 h-5 shrink-0 animate-pulse" />
+              <div className="min-w-0">
+                <span className="font-extrabold uppercase tracking-wider mr-2">
+                  AKTYWNY ALARM: {status.activeAlarm.label}
+                </span>
+                <span className="text-rose-100">
+                  ({status.activeAlarm.soundName} · Wyzwolił: {status.activeAlarm.triggeredBy})
+                </span>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {activeTab !== 'alarms' && (canManualBell || canSchedules) && (
+                <button
+                  type="button"
+                  onClick={() => handleTabChange('alarms')}
+                  className="px-3 py-1 rounded-md bg-rose-950/60 hover:bg-rose-950 border border-rose-300/50 text-white font-semibold cursor-pointer"
+                >
+                  Otwórz Alarmy
+                </button>
+              )}
+              {canManualBell && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const res = await apiFetch('/api/alarms/cancel', { method: 'POST' });
+                    if (res.ok) {
+                      await Promise.all([fetchStatus(), fetchHistory()]);
+                      showNotification('Alarm został odwołany.', 'info');
+                    }
+                  }}
+                  className="px-3 py-1 rounded-md bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold cursor-pointer flex items-center gap-1"
+                >
+                  <AlertOctagon className="w-3.5 h-3.5" />
+                  <span>Odwołaj alarm</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Main Content Viewport */}
       <main className="flex-1 w-full max-w-[1720px] mx-auto px-3 sm:px-6 lg:px-8 py-4 sm:py-6 min-w-0">
         {activeTab === 'dashboard' &&
@@ -747,6 +837,7 @@ export default function App() {
               onStopRadioLinux={handleStopRadioLinux}
               onOpenRadioTab={() => handleTabChange('radio')}
               onOpenTvMode={() => handleTabChange('tv')}
+              onOpenAlarmsTab={canManualBell || canSchedules ? () => handleTabChange('alarms') : undefined}
               canManualBell={canManualBell}
               canChangeSchedule={canSchedules}
               canControlRadio={canRadio}
@@ -765,6 +856,22 @@ export default function App() {
               status={status}
               onSaveConfig={handleSaveConfig}
               onControlAmplifier={handleControlAmplifier}
+            />
+          ) : (
+            noAccessCard
+          ))}
+
+        {activeTab === 'alarms' &&
+          (canManualBell || canSchedules ? (
+            <AlarmsView
+              config={config}
+              sounds={sounds}
+              status={status}
+              canTriggerAlarms={canManualBell}
+              onSaveConfig={handleSaveConfig}
+              onRefreshStatus={fetchStatus}
+              onRefreshHistory={fetchHistory}
+              onOpenAlarmPanelKiosk={(tok) => handleTabChange('alarm_panel', tok)}
             />
           ) : (
             noAccessCard

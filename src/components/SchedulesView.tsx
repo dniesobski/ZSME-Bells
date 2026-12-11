@@ -214,7 +214,6 @@ export const SchedulesView: React.FC<SchedulesViewProps> = ({
 
   const handleDeleteProfile = () => {
     if (localProfiles.length <= 1) {
-      alert('Nie można usunąć jedynego profilu harmonogramu.');
       return;
     }
     const remaining = localProfiles.filter((p) => p.id !== selectedProfileId);

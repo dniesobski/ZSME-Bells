@@ -31,13 +31,13 @@ export const PERMISSION_DEFINITIONS: PermissionMeta[] = [
   },
   {
     key: 'manual_bell',
-    label: 'Dzwonek ręczny i wyciszenie',
-    description: 'Ręczne wyzwalanie dzwonków, test audio oraz wyciszanie (Cisza)',
+    label: 'Dzwonek ręczny, wyciszenie i alarmy',
+    description: 'Ręczne wyzwalanie dzwonków, wyciszanie (Cisza) oraz wyzwalanie/odwoływanie alarmów (3 sygnały + odwołanie)',
   },
   {
     key: 'schedules_edit',
-    label: 'Harmonogram dzwonków',
-    description: 'Edycja lekcji, przerw, profili czasowych i planu tygodnia',
+    label: 'Harmonogram i programowanie alarmów',
+    description: 'Edycja lekcji, przerw, profili czasowych, planu tygodnia oraz konfiguracja 4 klawiszy alarmowych (RPi 2)',
     tabId: 'schedules',
   },
   {

@@ -208,7 +208,6 @@ export const RadioView: React.FC<RadioViewProps> = ({
 
   const handleDeleteStation = (id: string) => {
     if (stations.length <= 1) {
-      alert('W systemie powinna pozostać przynajmniej jedna stacja radiowa.');
       return;
     }
     const nextStations = stations.filter((s) => s.id !== id);
@@ -617,9 +616,14 @@ export const RadioView: React.FC<RadioViewProps> = ({
                       </button>
                       <button
                         type="button"
+                        disabled={stations.length <= 1}
                         onClick={() => handleDeleteStation(station.id)}
-                        className="p-1.5 text-slate-400 hover:text-rose-400 hover:bg-rose-950/40 rounded transition-colors cursor-pointer"
-                        title="Usuń stację"
+                        className="p-1.5 text-slate-400 hover:text-rose-400 hover:bg-rose-950/40 rounded transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+                        title={
+                          stations.length <= 1
+                            ? 'W systemie musi pozostać przynajmniej jedna stacja'
+                            : 'Usuń stację'
+                        }
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>

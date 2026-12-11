@@ -156,6 +156,7 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
   const [deleteFolderSoundsToo, setDeleteFolderSoundsToo] = useState(false);
   const [isDeletingFolder, setIsDeletingFolder] = useState(false);
   const [movingSoundId, setMovingSoundId] = useState<string | null>(null);
+  const [confirmDeleteSoundId, setConfirmDeleteSoundId] = useState<string | null>(null);
   const [folderMsg, setFolderMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [remoteTargetFolderId, setRemoteTargetFolderId] = useState<string>('');
 
@@ -3254,14 +3255,36 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
                         ))}
                       </select>
 
-                      <button
-                        type="button"
-                        onClick={() => onDeleteCustomSound(sound.id)}
-                        className="p-1.5 text-slate-400 hover:text-rose-400 hover:bg-rose-950/40 rounded transition-colors cursor-pointer shrink-0"
-                        title="Usuń plik"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      {confirmDeleteSoundId === sound.id ? (
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              setConfirmDeleteSoundId(null);
+                              await onDeleteCustomSound(sound.id);
+                            }}
+                            className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-bold cursor-pointer"
+                          >
+                            Usuń
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteSoundId(null)}
+                            className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] cursor-pointer"
+                          >
+                            Anuluj
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteSoundId(sound.id)}
+                          className="p-1.5 text-slate-400 hover:text-rose-400 hover:bg-rose-950/40 rounded transition-colors cursor-pointer shrink-0"
+                          title="Usuń plik"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
                   </div>
                 );

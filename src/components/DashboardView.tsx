@@ -16,6 +16,7 @@ import {
   MemoryStick,
   Thermometer,
   Shuffle,
+  Siren,
 } from 'lucide-react';
 import {
   Area,
@@ -139,6 +140,7 @@ interface DashboardViewProps {
   onStopRadioLinux: () => Promise<void>;
   onOpenRadioTab: () => void;
   onOpenTvMode: () => void;
+  onOpenAlarmsTab?: () => void;
   canManualBell?: boolean;
   canChangeSchedule?: boolean;
   canControlRadio?: boolean;
@@ -159,6 +161,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onStopRadioLinux,
   onOpenRadioTab,
   onOpenTvMode,
+  onOpenAlarmsTab,
   canManualBell = true,
   canChangeSchedule = true,
   canControlRadio = true,
@@ -263,7 +266,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
 
             <div className="flex items-center gap-2">
-              {status?.isMuted ? (
+              {status?.activeAlarm?.active ? (
+                <span className="text-xs text-white bg-rose-600 border border-rose-300 px-2.5 py-0.5 rounded-full font-bold flex items-center gap-1.5 animate-pulse">
+                  <Siren className="w-3.5 h-3.5" />
+                  ALARM: {status.activeAlarm.shortLabel || status.activeAlarm.label}
+                </span>
+              ) : status?.isMuted ? (
                 <span className="text-xs text-rose-400 bg-rose-950/60 border border-rose-800 px-2.5 py-0.5 rounded-full font-medium">
                   Tryb cichy aktywny
                 </span>
@@ -501,6 +509,22 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <Tv className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                 <span>Ekran TV</span>
               </button>
+
+              {onOpenAlarmsTab && (
+                <button
+                  type="button"
+                  onClick={onOpenAlarmsTab}
+                  className={`flex-1 min-w-[105px] p-2.5 rounded-lg border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                    status?.activeAlarm?.active
+                      ? 'bg-rose-600 hover:bg-rose-500 border-rose-300 text-white animate-pulse'
+                      : 'bg-rose-950/40 hover:bg-rose-900/50 border-rose-800/70 text-rose-200'
+                  }`}
+                  title="Panel alarmowy (3 sygnały + odwołanie) i konfiguracja Raspberry Pi 2"
+                >
+                  <Siren className="w-3.5 h-3.5 shrink-0" />
+                  <span>{status?.activeAlarm?.active ? 'Alarm Aktywny!' : 'Alarmy'}</span>
+                </button>
+              )}
             </div>
 
             {testingMsg && (

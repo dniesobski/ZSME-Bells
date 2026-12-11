@@ -4,6 +4,8 @@ export type BellType =
   | 'warning'
   | 'manual'
   | 'emergency'
+  | 'alarm_trigger'
+  | 'alarm_cancel'
   | 'radio_start'
   | 'radio_stop'
   | 'amplifier_on'
@@ -15,6 +17,49 @@ export type BellType =
   | 'user_logout'
   | 'user_action'
   | 'settings_change';
+
+export type AlarmButtonId = 'alarm_1' | 'alarm_2' | 'alarm_3' | 'alarm_cancel';
+export type AlarmButtonColor = 'rose' | 'amber' | 'violet' | 'sky' | 'emerald';
+
+export interface AlarmButtonConfig {
+  id: AlarmButtonId;
+  action: 'trigger' | 'cancel';
+  enabled: boolean;
+  label: string;
+  shortLabel: string;
+  description: string;
+  tvBannerText: string;
+  color: AlarmButtonColor;
+  soundId: string;
+  volumePercent: number;
+  loopSound: boolean;
+  loopPauseSeconds: number;
+  confirmRequired: boolean;
+}
+
+export interface AlarmSystemConfig {
+  buttons: AlarmButtonConfig[];
+  rpiApiKey: string;
+  controllerHostUrl?: string;
+  showBannerOnTv: boolean;
+  pauseSchoolBellsDuringAlarm: boolean;
+}
+
+export interface ActiveAlarmState {
+  active: boolean;
+  buttonId: AlarmButtonId | null;
+  label: string | null;
+  shortLabel: string | null;
+  description: string | null;
+  tvBannerText: string | null;
+  color: AlarmButtonColor;
+  soundId: string | null;
+  soundName: string | null;
+  triggeredAt: string | null;
+  triggeredBy: string | null;
+  isPlayingAudio: boolean;
+  loopSound: boolean;
+}
 
 export interface RadioStation {
   id: string;
@@ -188,6 +233,8 @@ export interface AppConfig {
   remoteBellsUrl?: string;
   bellFolders?: BellFolder[];
   bellRandomizer?: BellRandomizerConfig;
+  // System 3 sygnałów alarmowych + odwołanie oraz panel dotykowy Raspberry Pi
+  alarmConfig?: AlarmSystemConfig;
 }
 
 export type TvSlideType = 'image' | 'pdf' | 'url' | 'announcement';
@@ -423,6 +470,7 @@ export interface SystemStatus {
     weekKey: string;
     dayOfWeek: number;
   } | null;
+  activeAlarm?: ActiveAlarmState | null;
 }
 
 export type PermissionKey =
@@ -494,6 +542,7 @@ export interface TvPublicData {
   tvSlideshow?: TvSlideshowConfig;
   weather?: TvWeatherData | null;
   serverTime?: string;
+  activeAlarm?: ActiveAlarmState | null;
 }
 
 export interface DebianGitConfig {

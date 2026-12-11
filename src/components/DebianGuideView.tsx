@@ -56,6 +56,10 @@ export const DebianGuideView: React.FC<DebianGuideViewProps> = ({ config, onImpo
     type: 'success' | 'error' | 'info';
     text: string;
   } | null>(null);
+  const [backupMsg, setBackupMsg] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
   const logsEndRef = useRef<HTMLDivElement | null>(null);
   const gitInputsInitializedRef = useRef(false);
 
@@ -295,19 +299,31 @@ export const DebianGuideView: React.FC<DebianGuideViewProps> = ({ config, onImpo
 
   const handleImportBackup = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
+    setBackupMsg(null);
     const reader = new FileReader();
     reader.onload = async (event) => {
       try {
         const parsed = JSON.parse(event.target?.result as string);
         if (parsed.schedules && parsed.activeProfileId) {
           await onImportConfig(parsed);
-          alert('Kopia zapasowa konfiguracji została pomyślnie wczytana!');
+          setBackupMsg({
+            type: 'success',
+            text: 'Kopia zapasowa konfiguracji została pomyślnie wczytana!',
+          });
+          setTimeout(() => setBackupMsg(null), 5000);
         } else {
-          alert('Nieprawidłowy format pliku kopii zapasowej.');
+          setBackupMsg({
+            type: 'error',
+            text: 'Nieprawidłowy format pliku kopii zapasowej.',
+          });
         }
       } catch (err: any) {
-        alert(`Błąd odczytu pliku: ${err.message}`);
+        setBackupMsg({
+          type: 'error',
+          text: `Błąd odczytu pliku: ${err?.message || 'Nieznany błąd'}`,
+        });
       }
     };
     reader.readAsText(file);
@@ -426,6 +442,23 @@ echo "Status: systemctl status harmonia-bell"
               </label>
             </div>
           </div>
+
+          {backupMsg && (
+            <div
+              className={`p-3 rounded-lg border text-xs flex items-center gap-2 ${
+                backupMsg.type === 'error'
+                  ? 'bg-rose-950/60 border-rose-800/80 text-rose-200'
+                  : 'bg-emerald-950/50 border-emerald-800/80 text-emerald-200'
+              }`}
+            >
+              {backupMsg.type === 'error' ? (
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+              ) : (
+                <Check className="w-4 h-4 text-emerald-400 shrink-0" />
+              )}
+              <span>{backupMsg.text}</span>
+            </div>
+          )}
         </div>
 
         {/* Service Restart & Debian 13 System Reboot Controls */}
@@ -440,7 +473,7 @@ echo "Status: systemctl status harmonia-bell"
                   Sterowanie Usługą i Systemem Debian 13
                 </h3>
                 <p className="text-xs text-slate-400">
-                  Szybki restart usługi kontrolera dzwonków (<code className="font-mono text-slate-300">harmoniabell.service</code>) lub pełny restart komputera Debian 13
+                  Szybki restart usługi kontrolera dzwonków (<code className="font-mono text-slate-300">harmonia-bell.service</code>) lub pełny restart komputera Debian 13
                 </p>
               </div>
             </div>
@@ -1051,12 +1084,21 @@ echo "Status: systemctl status harmonia-bell"
             </code>
           </div>
 
-          <div className="p-3 rounded-lg bg-slate-900/70 border border-slate-700/60 md:col-span-2 min-w-0">
+          <div className="p-3 rounded-lg bg-slate-900/70 border border-slate-700/60 min-w-0">
             <span className="text-slate-400 block mb-1">
               Uruchomienie pełnoekranowego widoku na telewizorze szkolnym (tryb kiosku):
             </span>
             <code className="text-amber-300 font-mono font-bold block bg-slate-950 p-2 rounded overflow-x-auto whitespace-nowrap">
               chromium --kiosk --noerrdialogs --disable-infobars http://ADRES_IP_DEBIANA:3000/tv
+            </code>
+          </div>
+
+          <div className="p-3 rounded-lg bg-slate-900/70 border border-slate-700/60 min-w-0">
+            <span className="text-slate-400 block mb-1">
+              Panel dotykowy 4 klawiszy alarmowych (Raspberry Pi 2 — skrypt instalacyjny w zakładce Alarmy):
+            </span>
+            <code className="text-rose-300 font-mono font-bold block bg-slate-950 p-2 rounded overflow-x-auto whitespace-nowrap">
+              http://ADRES_IP_DEBIANA:3000/alarm-panel?token=KLUCZ_API_RPI
             </code>
           </div>
         </div>

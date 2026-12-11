@@ -76,9 +76,11 @@ export const AccountView: React.FC<AccountViewProps> = ({
   const [newUserMustChange, setNewUserMustChange] = useState(false);
   const [isCreatingUser, setIsCreatingUser] = useState(false);
 
-  // Inline password reset for user
+  // Inline password reset & delete confirmation for user
   const [resetUserId, setResetUserId] = useState<string | null>(null);
   const [resetPasswordValue, setResetPasswordValue] = useState('');
+  const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
+  const [confirmDeleteGroupId, setConfirmDeleteGroupId] = useState<string | null>(null);
 
   // Create / Edit Group Form
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
@@ -272,7 +274,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
   };
 
   const handleDeleteUser = async (u: UserAccountPublic) => {
-    if (!confirm(`Czy na pewno chcesz usunąć konto użytkownika „${u.username}”?`)) return;
+    setConfirmDeleteUserId(null);
     setRbacError(null);
     try {
       const res = await apiFetch(`/api/admin/users/${u.id}`, { method: 'DELETE' });
@@ -356,7 +358,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
   };
 
   const handleDeleteGroup = async (group: PermissionGroup) => {
-    if (!confirm(`Czy na pewno chcesz usunąć grupę „${group.name}”?`)) return;
+    setConfirmDeleteGroupId(null);
     setRbacError(null);
     try {
       const res = await apiFetch(`/api/admin/groups/${group.id}`, { method: 'DELETE' });
@@ -819,16 +821,34 @@ export const AccountView: React.FC<AccountViewProps> = ({
                         )}
 
                         {/* Delete user */}
-                        {!isSelf && (
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteUser(u)}
-                            title="Usuń użytkownika"
-                            className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-950 border border-slate-700 hover:border-rose-800 text-slate-400 hover:text-rose-300 cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
+                        {!isSelf &&
+                          (confirmDeleteUserId === u.id ? (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteUser(u)}
+                                className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-bold cursor-pointer"
+                              >
+                                Usuń
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteUserId(null)}
+                                className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] cursor-pointer"
+                              >
+                                Anuluj
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteUserId(u.id)}
+                              title="Usuń użytkownika"
+                              className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-950 border border-slate-700 hover:border-rose-800 text-slate-400 hover:text-rose-300 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          ))}
                       </div>
                     </div>
 
@@ -1048,16 +1068,34 @@ export const AccountView: React.FC<AccountViewProps> = ({
                           <span>Edytuj</span>
                         </button>
 
-                        {!grp.isSystem && (
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteGroup(grp)}
-                            title="Usuń grupę"
-                            className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-950 border border-slate-700 hover:border-rose-800 text-slate-400 hover:text-rose-300 cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
+                        {!grp.isSystem &&
+                          (confirmDeleteGroupId === grp.id ? (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteGroup(grp)}
+                                className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-bold cursor-pointer"
+                              >
+                                Usuń grupę
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteGroupId(null)}
+                                className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] cursor-pointer"
+                              >
+                                Anuluj
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteGroupId(grp.id)}
+                              title="Usuń grupę"
+                              className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-950 border border-slate-700 hover:border-rose-800 text-slate-400 hover:text-rose-300 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          ))}
                       </div>
                     </div>
 

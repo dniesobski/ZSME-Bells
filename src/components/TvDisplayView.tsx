@@ -19,6 +19,7 @@ import {
   Pin,
   Sparkles,
   Wind,
+  Siren,
 } from 'lucide-react';
 import {
   AppConfig,
@@ -343,7 +344,28 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({
 
   const todayFormatted = formatTvDate(new Date(), tvCfg.dateFormat || 'full');
 
+  const activeTvAlarm =
+    tvData !== undefined
+      ? tvData?.activeAlarm?.active
+        ? tvData.activeAlarm
+        : null
+      : status?.activeAlarm?.active
+      ? status.activeAlarm
+      : null;
+
   const getStatePresentation = () => {
+    if (activeTvAlarm) {
+      const color = '#e11d48';
+      return {
+        badge: `ALARM AKTYWNY · ${activeTvAlarm.shortLabel || 'SYRENA'}`,
+        headline: activeTvAlarm.tvBannerText || activeTvAlarm.label,
+        subline: `Sygnał: ${activeTvAlarm.soundName} · Wyzwolił: ${activeTvAlarm.triggeredBy}`,
+        icon: Siren,
+        accent: color,
+        cardBg: hexToRgba(color, 0.22),
+        cardBorder: hexToRgba('#ffffff', 0.65),
+      };
+    }
     if (status?.isMuted) {
       const color = '#f43f5e';
       return {
@@ -429,7 +451,9 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({
 
   const floatingControls = (
     <div
-      className={`fixed top-3 right-3 sm:top-4 sm:right-4 max-w-[calc(100vw-1.5rem)] z-50 flex flex-wrap justify-end items-center gap-2 transition-opacity duration-300 ${
+      className={`fixed ${
+        activeTvAlarm ? 'bottom-3 right-3 sm:bottom-4 sm:right-4' : 'top-3 right-3 sm:top-4 sm:right-4'
+      } max-w-[calc(100vw-1.5rem)] z-50 flex flex-wrap justify-end items-center gap-2 transition-opacity duration-300 ${
         controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
       }`}
     >
@@ -481,6 +505,27 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({
       </button>
     </div>
   );
+
+  const emergencyTvOverlay = activeTvAlarm ? (
+    <div className="fixed inset-x-0 top-0 z-50 bg-rose-700 border-b-4 border-white shadow-2xl px-4 sm:px-8 py-4 sm:py-5 flex flex-wrap items-center justify-between gap-4 animate-pulse">
+      <div className="flex items-center gap-4 min-w-0">
+        <div className="w-12 h-12 sm:w-16 sm:h-16 rounded-2xl bg-white/20 border-2 border-white/60 flex items-center justify-center text-white shrink-0">
+          <Siren className="w-7 h-7 sm:w-10 sm:h-10" />
+        </div>
+        <div className="min-w-0 text-white">
+          <div className="text-xs sm:text-sm font-extrabold uppercase tracking-widest text-rose-100">
+            KOMUNIKAT ALARMOWY · {activeTvAlarm.shortLabel || 'ALARM'}
+          </div>
+          <div className="text-xl sm:text-3xl lg:text-4xl font-black tracking-tight leading-tight break-words">
+            {activeTvAlarm.tvBannerText || activeTvAlarm.label}
+          </div>
+        </div>
+      </div>
+      <div className="font-mono text-2xl sm:text-4xl font-black tabular-nums text-white bg-black/30 px-4 py-2 rounded-xl border border-white/30">
+        {displayTime}
+      </div>
+    </div>
+  ) : null;
 
   // ==================== SLIDE STAGE RENDERER ====================
   if (isShowingSlide && currentVirtualItem?.slide) {
@@ -653,6 +698,7 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({
           color: tvCfg.textColor,
         }}
       >
+        {emergencyTvOverlay}
         {floatingControls}
 
         {barPos === 'top' && compactSlideBarElement}
@@ -812,6 +858,7 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({
         color: tvCfg.textColor,
       }}
     >
+      {emergencyTvOverlay}
       {floatingControls}
 
       {/* 1. TV Header Bar */}

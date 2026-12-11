@@ -7,6 +7,7 @@ import { ChildProcess, exec, execFile, execFileSync, execSync, spawn } from 'chi
 import dns from 'node:dns/promises';
 import net from 'node:net';
 import {
+  DEFAULT_ALARM_CONFIG,
   DEFAULT_BELL_RANDOMIZER_CONFIG,
   DEFAULT_REMOTE_BELLS_URL,
   DEFAULT_TV_DISPLAY_CONFIG,
@@ -15,6 +16,11 @@ import {
 } from './src/data/defaultConfig';
 import { PRESET_SOUNDS, getPresetWavBytes } from './src/utils/wavGenerator';
 import {
+  ActiveAlarmState,
+  AlarmButtonColor,
+  AlarmButtonConfig,
+  AlarmButtonId,
+  AlarmSystemConfig,
   AmplifierRule,
   AmplifierStatus,
   AppConfig,
@@ -202,6 +208,84 @@ if (fs.existsSync(CONFIG_FILE)) {
   }
 } else {
   fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
+}
+
+function generateRpiAlarmToken(): string {
+  return crypto.randomBytes(24).toString('hex');
+}
+
+function normalizeAlarmConfigOnBoot(raw: unknown): { value: AlarmSystemConfig; changed: boolean } {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  let changed = !raw || typeof raw !== 'object';
+  const rawKey = typeof src.rpiApiKey === 'string' ? src.rpiApiKey.trim() : '';
+  const rpiApiKey = /^[a-zA-Z0-9_-]{16,128}$/.test(rawKey) ? rawKey : generateRpiAlarmToken();
+  if (rpiApiKey !== rawKey) changed = true;
+
+  const validColors: AlarmButtonColor[] = ['rose', 'amber', 'violet', 'sky', 'emerald'];
+  const incomingButtons = Array.isArray(src.buttons) ? src.buttons : [];
+  const buttons: AlarmButtonConfig[] = DEFAULT_ALARM_CONFIG.buttons.map((defBtn) => {
+    const found = incomingButtons.find(
+      (b) => b && typeof b === 'object' && (b as Record<string, unknown>).id === defBtn.id
+    ) as Record<string, unknown> | undefined;
+    if (!found) {
+      changed = true;
+      return { ...defBtn };
+    }
+    const color = validColors.includes(found.color as AlarmButtonColor)
+      ? (found.color as AlarmButtonColor)
+      : defBtn.color;
+    const volNum = Number(found.volumePercent);
+    const pauseNum = Number(found.loopPauseSeconds);
+    return {
+      id: defBtn.id,
+      action: defBtn.action,
+      enabled: typeof found.enabled === 'boolean' ? found.enabled : defBtn.enabled,
+      label: typeof found.label === 'string' && found.label.trim() ? found.label.trim().slice(0, 80) : defBtn.label,
+      shortLabel:
+        typeof found.shortLabel === 'string' && found.shortLabel.trim()
+          ? found.shortLabel.trim().slice(0, 24)
+          : defBtn.shortLabel,
+      description:
+        typeof found.description === 'string' ? found.description.trim().slice(0, 140) : defBtn.description,
+      tvBannerText:
+        typeof found.tvBannerText === 'string' && found.tvBannerText.trim()
+          ? found.tvBannerText.trim().slice(0, 220)
+          : defBtn.tvBannerText,
+      color,
+      soundId:
+        typeof found.soundId === 'string' && found.soundId.trim() ? found.soundId.trim().slice(0, 120) : defBtn.soundId,
+      volumePercent: Number.isFinite(volNum) ? Math.min(100, Math.max(10, Math.round(volNum))) : defBtn.volumePercent,
+      loopSound: typeof found.loopSound === 'boolean' ? found.loopSound : defBtn.loopSound,
+      loopPauseSeconds: Number.isFinite(pauseNum)
+        ? Math.min(15, Math.max(0, Math.round(pauseNum)))
+        : defBtn.loopPauseSeconds,
+      confirmRequired:
+        typeof found.confirmRequired === 'boolean' ? found.confirmRequired : defBtn.confirmRequired,
+    };
+  });
+
+  return {
+    changed,
+    value: {
+      buttons,
+      rpiApiKey,
+      controllerHostUrl:
+        typeof src.controllerHostUrl === 'string' ? src.controllerHostUrl.trim().slice(0, 300) : '',
+      showBannerOnTv: typeof src.showBannerOnTv === 'boolean' ? src.showBannerOnTv : true,
+      pauseSchoolBellsDuringAlarm:
+        typeof src.pauseSchoolBellsDuringAlarm === 'boolean' ? src.pauseSchoolBellsDuringAlarm : true,
+    },
+  };
+}
+
+{
+  const normAlarm = normalizeAlarmConfigOnBoot(config.alarmConfig);
+  config.alarmConfig = normAlarm.value;
+  if (normAlarm.changed) {
+    try {
+      fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
+    } catch {}
+  }
 }
 
 // Load custom sounds
@@ -657,38 +741,37 @@ function detectLinuxAudioPlayer(): string {
 const detectedAudioTool = detectLinuxAudioPlayer();
 console.log(`[ZSMEBellController] Wykryty silnik audio Linux: ${detectedAudioTool}`);
 
+function resolveSoundFilePath(soundId: string): string | null {
+  let filePath = path.resolve(SOUNDS_DIR, `${path.basename(soundId)}.wav`);
+  if (!filePath.startsWith(SOUNDS_DIR + path.sep) || !fs.existsSync(filePath)) {
+    const custom = customSounds.find((s) => s.id === soundId);
+    if (custom && custom.filename) {
+      const candidate = path.resolve(SOUNDS_DIR, path.basename(custom.filename));
+      if (candidate.startsWith(SOUNDS_DIR + path.sep)) {
+        filePath = candidate;
+      }
+    }
+  }
+  if (!fs.existsSync(filePath)) {
+    filePath = path.join(SOUNDS_DIR, `${PRESET_SOUNDS[0].id}.wav`);
+  }
+  return fs.existsSync(filePath) ? filePath : null;
+}
+
 // Audio playback on Linux
 function playSoundOnLinux(
   soundId: string,
   volumePercent: number = 80
 ): Promise<{ success: boolean; tool: string; error?: string }> {
   return new Promise((resolve) => {
-    // Find file path safely inside SOUNDS_DIR
-    let filePath = path.resolve(SOUNDS_DIR, `${path.basename(soundId)}.wav`);
-    if (!filePath.startsWith(SOUNDS_DIR + path.sep) || !fs.existsSync(filePath)) {
-      // Check custom sounds
-      const custom = customSounds.find((s) => s.id === soundId);
-      if (custom && custom.filename) {
-        const candidate = path.resolve(SOUNDS_DIR, path.basename(custom.filename));
-        if (candidate.startsWith(SOUNDS_DIR + path.sep)) {
-          filePath = candidate;
-        }
-      }
-    }
-
-    if (!fs.existsSync(filePath)) {
-      // Fallback to first preset
-      filePath = path.join(SOUNDS_DIR, `${PRESET_SOUNDS[0].id}.wav`);
-    }
-
-    if (!fs.existsSync(filePath)) {
+    const filePath = resolveSoundFilePath(soundId);
+    if (!filePath) {
       return resolve({ success: false, tool: 'none', error: 'Brak pliku audio' });
     }
 
     const tool = config.audioEngine !== 'auto' ? config.audioEngine : detectedAudioTool;
 
     if (tool === 'simulation_mode' || process.platform === 'win32' || process.platform === 'darwin') {
-      // Emulate playback on platforms without linux PA or in container without hardware card
       console.log(`[ZSMEBellController - Audio Simulation] Odtwarzanie dźwięku: ${filePath} (Głośność: ${volumePercent}%)`);
       return resolve({ success: true, tool: 'simulation_mode' });
     }
@@ -719,6 +802,317 @@ function playSoundOnLinux(
       }
     });
   });
+}
+
+// ==================== EMERGENCY ALARM & RPI TOUCH PANEL ENGINE ====================
+let activeAlarmState: ActiveAlarmState | null = null;
+let alarmProcess: ChildProcess | null = null;
+let alarmLoopTimer: NodeJS.Timeout | null = null;
+let alarmPlaybackEpoch = 0;
+
+function getAlarmSystemConfig(): AlarmSystemConfig {
+  const norm = normalizeAlarmConfigOnBoot(config.alarmConfig);
+  config.alarmConfig = norm.value;
+  return norm.value;
+}
+
+function stopAlarmAudioPlayback(): void {
+  alarmPlaybackEpoch += 1;
+  if (alarmLoopTimer) {
+    clearTimeout(alarmLoopTimer);
+    alarmLoopTimer = null;
+  }
+  if (alarmProcess) {
+    const proc = alarmProcess;
+    alarmProcess = null;
+    try {
+      proc.kill('SIGTERM');
+      setTimeout(() => {
+        try {
+          if (!proc.killed) {
+            proc.kill('SIGKILL');
+          }
+        } catch {}
+      }, 400);
+    } catch {}
+  }
+}
+
+function spawnAlarmAudioOnce(
+  filePath: string,
+  volumePercent: number
+): { proc: ChildProcess | null; tool: string; simulated: boolean } {
+  const tool = config.audioEngine !== 'auto' ? config.audioEngine : detectedAudioTool;
+  if (tool === 'simulation_mode' || process.platform === 'win32' || process.platform === 'darwin') {
+    return { proc: null, tool: 'simulation_mode', simulated: true };
+  }
+
+  const volPct = Math.max(10, Math.min(100, Math.round(volumePercent)));
+  const volFloat = Math.max(0.1, Math.min(1.0, volPct / 100));
+
+  let bin = tool;
+  let args: string[] = [];
+  if (tool === 'mpv') {
+    bin = 'mpv';
+    args = ['--no-video', '--really-quiet', `--volume=${volPct}`, filePath];
+  } else if (tool === 'paplay') {
+    bin = 'paplay';
+    args = [`--volume=${Math.round(volFloat * 65536)}`, filePath];
+  } else if (tool === 'aplay') {
+    bin = 'aplay';
+    args =
+      config.audioDevice && config.audioDevice !== 'default'
+        ? ['-q', '-D', config.audioDevice, filePath]
+        : ['-q', filePath];
+  } else if (tool === 'ffplay') {
+    bin = 'ffplay';
+    args = ['-nodisp', '-autoexit', '-loglevel', 'quiet', '-volume', String(volPct), filePath];
+  } else if (tool === 'mpg123') {
+    bin = 'mpg123';
+    args = ['-q', '-f', String(Math.round(volFloat * 32768)), filePath];
+  } else {
+    bin = 'play';
+    args = ['-q', '-v', String(volFloat), filePath];
+  }
+
+  const proc = spawn(bin, args, { stdio: 'ignore' });
+  return { proc, tool, simulated: false };
+}
+
+function startAlarmAudioPlayback(
+  soundId: string,
+  volumePercent: number,
+  loopSound: boolean,
+  loopPauseSeconds: number,
+  onFinishedSingle?: () => void
+): { success: boolean; tool: string; error?: string } {
+  stopAlarmAudioPlayback();
+  const filePath = resolveSoundFilePath(soundId);
+  if (!filePath) {
+    return { success: false, tool: 'none', error: 'Brak pliku audio alarmu' };
+  }
+
+  const epoch = alarmPlaybackEpoch;
+  const pauseMs = Math.max(150, Math.round(loopPauseSeconds * 1000));
+
+  const launchOnce = (): { success: boolean; tool: string; error?: string } => {
+    if (epoch !== alarmPlaybackEpoch) {
+      return { success: true, tool: 'cancelled' };
+    }
+    try {
+      const { proc, tool, simulated } = spawnAlarmAudioOnce(filePath, volumePercent);
+      if (simulated || !proc) {
+        console.log(
+          `[ZSMEBellController - Alarm Simulation] Odtwarzanie alarmu: ${filePath} (Głośność: ${volumePercent}%, pętla: ${loopSound})`
+        );
+        if (!loopSound) {
+          alarmLoopTimer = setTimeout(() => {
+            if (epoch === alarmPlaybackEpoch && onFinishedSingle) {
+              onFinishedSingle();
+            }
+          }, 3200);
+        }
+        return { success: true, tool: 'simulation_mode' };
+      }
+
+      alarmProcess = proc;
+      proc.on('error', (err) => {
+        console.error('[ZSMEBellController - Alarm Audio Error]', err.message);
+        if (alarmProcess === proc) {
+          alarmProcess = null;
+        }
+      });
+      proc.on('exit', () => {
+        if (alarmProcess === proc) {
+          alarmProcess = null;
+        }
+        if (epoch !== alarmPlaybackEpoch) return;
+        if (loopSound && activeAlarmState?.active) {
+          alarmLoopTimer = setTimeout(() => {
+            if (epoch === alarmPlaybackEpoch && activeAlarmState?.active) {
+              launchOnce();
+            }
+          }, pauseMs);
+        } else if (onFinishedSingle) {
+          onFinishedSingle();
+        }
+      });
+
+      return { success: true, tool };
+    } catch (err: any) {
+      return { success: false, tool: 'error', error: err?.message || 'Błąd uruchomienia audio' };
+    }
+  };
+
+  return launchOnce();
+}
+
+function triggerAlarmByButton(
+  buttonId: AlarmButtonId,
+  actorName: string,
+  sourceLabel: string
+): {
+  ok: boolean;
+  error?: string;
+  action: 'trigger' | 'cancel';
+  activeAlarm: ActiveAlarmState | null;
+  tool: string;
+  button: AlarmButtonConfig | null;
+} {
+  const alarmCfg = getAlarmSystemConfig();
+  const btn = alarmCfg.buttons.find((b) => b.id === buttonId);
+  if (!btn) {
+    return {
+      ok: false,
+      error: `Nieznany przycisk alarmowy: ${buttonId}`,
+      action: 'trigger',
+      activeAlarm: activeAlarmState,
+      tool: 'none',
+      button: null,
+    };
+  }
+  if (!btn.enabled) {
+    return {
+      ok: false,
+      error: `Przycisk "${btn.label}" jest wyłączony w konfiguracji.`,
+      action: btn.action,
+      activeAlarm: activeAlarmState,
+      tool: 'none',
+      button: btn,
+    };
+  }
+
+  if (btn.action === 'cancel') {
+    return cancelActiveAlarm(actorName, sourceLabel, btn);
+  }
+
+  // Stop radio immediately during emergency alarm
+  if (radioStatus.isPlaying) {
+    stopRadioStream(`Sygnał alarmowy: ${btn.label}`, true, actorName);
+  }
+
+  // Power on PA amplifier if controlled by server
+  if (config.amplifierControlEnabled) {
+    try {
+      writeAmplifierSignal(
+        '1',
+        'manual',
+        `Alarm krytyczny: ${btn.label}`,
+        undefined,
+        undefined,
+        actorName
+      );
+    } catch {}
+  }
+
+  const now = new Date();
+  const soundName = findSoundNameById(btn.soundId);
+
+  activeAlarmState = {
+    active: true,
+    buttonId: btn.id,
+    label: btn.label,
+    shortLabel: btn.shortLabel,
+    description: btn.description,
+    tvBannerText: btn.tvBannerText || btn.label,
+    color: btn.color,
+    soundId: btn.soundId,
+    soundName,
+    triggeredAt: now.toISOString(),
+    triggeredBy: `${actorName} (${sourceLabel})`,
+    isPlayingAudio: true,
+    loopSound: btn.loopSound,
+  };
+
+  const playbackRes = startAlarmAudioPlayback(
+    btn.soundId,
+    btn.volumePercent,
+    btn.loopSound,
+    btn.loopPauseSeconds,
+    () => {
+      if (activeAlarmState && activeAlarmState.buttonId === btn.id) {
+        activeAlarmState = { ...activeAlarmState, isPlayingAudio: false };
+      }
+    }
+  );
+
+  if (!playbackRes.success && activeAlarmState) {
+    activeAlarmState = { ...activeAlarmState, isPlayingAudio: false };
+  }
+
+  appendHistoryEvent({
+    idPrefix: 'alm',
+    timestamp: now,
+    bellType: 'alarm_trigger',
+    title: `ALARM: ${btn.label}`,
+    soundName,
+    status: playbackRes.success ? (playbackRes.tool === 'simulation_mode' ? 'simulated' : 'played_linux') : 'error',
+    details: `Źródło: ${sourceLabel} · Głośność: ${btn.volumePercent}% · Pętla: ${btn.loopSound ? 'TAK' : 'NIE'} · Silnik: ${playbackRes.tool}`,
+    username: actorName,
+  });
+
+  return {
+    ok: playbackRes.success,
+    error: playbackRes.error,
+    action: 'trigger',
+    activeAlarm: activeAlarmState,
+    tool: playbackRes.tool,
+    button: btn,
+  };
+}
+
+function cancelActiveAlarm(
+  actorName: string,
+  sourceLabel: string,
+  cancelBtnOverride?: AlarmButtonConfig
+): {
+  ok: boolean;
+  error?: string;
+  action: 'cancel';
+  activeAlarm: ActiveAlarmState | null;
+  tool: string;
+  button: AlarmButtonConfig | null;
+} {
+  const alarmCfg = getAlarmSystemConfig();
+  const cancelBtn =
+    cancelBtnOverride ||
+    alarmCfg.buttons.find((b) => b.action === 'cancel') ||
+    DEFAULT_ALARM_CONFIG.buttons[3];
+
+  const prevLabel = activeAlarmState?.label || null;
+
+  stopAlarmAudioPlayback();
+  activeAlarmState = null;
+
+  let playRes: { success: boolean; tool: string; error?: string } = {
+    success: true,
+    tool: 'none',
+  };
+
+  if (cancelBtn.enabled && cancelBtn.soundId) {
+    playRes = startAlarmAudioPlayback(cancelBtn.soundId, cancelBtn.volumePercent, false, 0);
+  }
+
+  const now = new Date();
+  appendHistoryEvent({
+    idPrefix: 'alm_clr',
+    timestamp: now,
+    bellType: 'alarm_cancel',
+    title: prevLabel ? `ODWOŁANIE ALARMU: ${prevLabel}` : `Odwołanie alarmu (${cancelBtn.label})`,
+    soundName: cancelBtn.soundId ? findSoundNameById(cancelBtn.soundId) : 'Cisza',
+    status: playRes.success ? (playRes.tool === 'simulation_mode' ? 'simulated' : 'played_linux') : 'error',
+    details: `Źródło: ${sourceLabel} · Zatrzymano syrenę alarmową${prevLabel ? ` (${prevLabel})` : ''}`,
+    username: actorName,
+  });
+
+  return {
+    ok: playRes.success,
+    error: playRes.error,
+    action: 'cancel',
+    activeAlarm: null,
+    tool: playRes.tool,
+    button: cancelBtn,
+  };
 }
 
 // ==================== INTERNET RADIO STREAM ENGINE ====================
@@ -1159,6 +1553,7 @@ function computeSystemStatus(): SystemStatus {
     platform: process.platform,
     uptimeSeconds: Math.floor(process.uptime()),
     dailyRandomBell: getDailyRandomBellStatus(now),
+    activeAlarm: activeAlarmState,
   };
 }
 
@@ -1859,6 +2254,13 @@ let lastTriggeredMinute = '';
 
 // Break-time radio automation handler (runs every second)
 function handleBreakRadioTick(now: Date) {
+  if (activeAlarmState?.active && getAlarmSystemConfig().pauseSchoolBellsDuringAlarm) {
+    if (radioStatus.isPlaying) {
+      stopRadioStream('Wstrzymano na czas alarmu');
+    }
+    return;
+  }
+
   // Never interrupt a manually started broadcast unless system is muted
   if (config.muteUntil && new Date(config.muteUntil) > now) {
     if (radioStatus.isPlaying) {
@@ -3079,6 +3481,10 @@ setInterval(async () => {
   if (lastTriggeredMinute === timeKey) return;
   lastTriggeredMinute = timeKey;
 
+  if (activeAlarmState?.active && getAlarmSystemConfig().pauseSchoolBellsDuringAlarm) {
+    return; // Pause regular lesson bells while an emergency alarm is active
+  }
+
   if (config.muteUntil && new Date(config.muteUntil) > now) {
     return; // System is temporarily muted
   }
@@ -3868,6 +4274,7 @@ app.get('/api/tv-data', async (_req: Request, res: Response) => {
     },
     weather,
     serverTime: now.toISOString(),
+    activeAlarm: getAlarmSystemConfig().showBannerOnTv ? activeAlarmState : null,
   };
   res.json(payload);
 });
@@ -4042,6 +4449,7 @@ const CONFIG_KEY_PERMISSIONS: Record<string, PermissionKey[]> = {
   remoteBellsUrl: ['sounds_manage', 'schedules_edit'],
   bellFolders: ['sounds_manage', 'schedules_edit'],
   bellRandomizer: ['sounds_manage', 'schedules_edit'],
+  alarmConfig: ['manual_bell', 'schedules_edit'],
 };
 
 function sanitizeSlideDateTime(val: unknown): string | null {
@@ -4429,6 +4837,19 @@ app.post('/api/config', requireAuth, (req: AuthenticatedRequest, res: Response) 
       incoming.bellRandomizer = sanitizedRand;
     }
 
+    if ('alarmConfig' in incoming && incoming.alarmConfig !== undefined) {
+      const currentAlarmCfg = getAlarmSystemConfig();
+      const rawAlarm = incoming.alarmConfig;
+      if (!rawAlarm || typeof rawAlarm !== 'object' || Array.isArray(rawAlarm)) {
+        return res.status(400).json({ success: false, error: 'Nieprawidłowy format konfiguracji alarmów.' });
+      }
+      const norm = normalizeAlarmConfigOnBoot({
+        ...(rawAlarm as Record<string, unknown>),
+        rpiApiKey: currentAlarmCfg.rpiApiKey,
+      });
+      incoming.alarmConfig = norm.value;
+    }
+
     let removedMediaFiles: string[] = [];
     if ('tvSlideshow' in incoming && incoming.tvSlideshow !== undefined) {
       const sanitizedShow = sanitizeTvSlideshowConfig(incoming.tvSlideshow);
@@ -4511,6 +4932,7 @@ app.post('/api/config', requireAuth, (req: AuthenticatedRequest, res: Response) 
         remoteBellsUrl: 'Adres katalogu dzwonków WWW',
         bellFolders: 'Katalogi dzwonków',
         bellRandomizer: 'Ustawienia losowania dzwonków',
+        alarmConfig: 'Alarmy i Panel dotykowy RPi',
       };
       const uniqueSections = Array.from(
         new Set(
@@ -4593,6 +5015,183 @@ app.post('/api/trigger-bell', requireAnyPermission(['manual_bell']), async (req:
     message: `Wyzwolono dzwonek: ${soundName}`,
   });
 });
+
+// 3b. Emergency Alarms & Raspberry Pi 2 Touch Kiosk API
+function extractAlarmPanelToken(req: Request): string {
+  const headerTok = typeof req.headers['x-alarm-token'] === 'string' ? req.headers['x-alarm-token'].trim() : '';
+  if (headerTok) return headerTok;
+  const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
+  if (authHeader.toLowerCase().startsWith('bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  const queryTok = typeof req.query.token === 'string' ? req.query.token.trim() : '';
+  return queryTok;
+}
+
+function verifyAlarmPanelToken(req: Request): boolean {
+  const incoming = extractAlarmPanelToken(req);
+  const expected = getAlarmSystemConfig().rpiApiKey;
+  if (!incoming || !expected) return false;
+  const a = crypto.createHash('sha256').update(incoming).digest();
+  const b = crypto.createHash('sha256').update(expected).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function resolveAlarmPanelCaller(
+  req: Request,
+  requireManualPermissionForSession: boolean
+): { ok: true; actor: string; defaultSource: string } | { ok: false; status: number; error: string } {
+  if (verifyAlarmPanelToken(req)) {
+    return { ok: true, actor: 'Panel RPi', defaultSource: 'Panel Dotykowy RPi' };
+  }
+  const ctx = verifySessionToken(extractRequestToken(req));
+  if (!ctx) {
+    return { ok: false, status: 401, error: 'Wymagany klucz panelu RPi lub aktywna sesja operatora.' };
+  }
+  if (requireManualPermissionForSession && !ctx.permissions.includes('manual_bell')) {
+    return { ok: false, status: 403, error: 'Brak uprawnień do wyzwalania i odwoływania alarmów.' };
+  }
+  return {
+    ok: true,
+    actor: ctx.user.username,
+    defaultSource: 'Panel WWW',
+  };
+}
+
+app.get('/api/alarm-panel/state', (req: Request, res: Response) => {
+  const caller = resolveAlarmPanelCaller(req, false);
+  if (!caller.ok) {
+    return res.status(caller.status).json({ error: caller.error });
+  }
+  const now = new Date();
+  const alarmCfg = getAlarmSystemConfig();
+  res.json({
+    schoolName: config.schoolName,
+    schoolSubtitle: config.schoolSubtitle,
+    serverTime: now.toISOString(),
+    currentTimeStr: formatLocalTimeHMS(now),
+    activeAlarm: activeAlarmState,
+    buttons: alarmCfg.buttons.map((b) => ({
+      ...b,
+      soundName: findSoundNameById(b.soundId),
+    })),
+  });
+});
+
+app.post('/api/alarm-panel/trigger', (req: Request, res: Response) => {
+  const caller = resolveAlarmPanelCaller(req, true);
+  if (!caller.ok) {
+    return res.status(caller.status).json({ success: false, error: caller.error });
+  }
+  const rawBtnId = typeof req.body?.buttonId === 'string' ? req.body.buttonId.trim() : '';
+  const validIds: AlarmButtonId[] = ['alarm_1', 'alarm_2', 'alarm_3', 'alarm_cancel'];
+  if (!validIds.includes(rawBtnId as AlarmButtonId)) {
+    return res.status(400).json({ success: false, error: 'Nieprawidłowy identyfikator przycisku alarmowego.' });
+  }
+  const sourceRaw = typeof req.body?.source === 'string' ? req.body.source.trim().slice(0, 60) : '';
+  const sourceLabel = sourceRaw || caller.defaultSource;
+  const result = triggerAlarmByButton(rawBtnId as AlarmButtonId, caller.actor, sourceLabel);
+  if (!result.button) {
+    return res.status(404).json({ success: false, error: result.error });
+  }
+  if (!result.button.enabled) {
+    return res.status(400).json({ success: false, error: result.error });
+  }
+  res.json({
+    success: result.ok,
+    action: result.action,
+    activeAlarm: result.activeAlarm,
+    tool: result.tool,
+    error: result.error,
+    message:
+      result.action === 'cancel'
+        ? `Wykonano: ${result.button.label}`
+        : `Uruchomiono sygnał alarmowy: ${result.button.label}`,
+  });
+});
+
+app.post('/api/alarm-panel/cancel', (req: Request, res: Response) => {
+  const caller = resolveAlarmPanelCaller(req, true);
+  if (!caller.ok) {
+    return res.status(caller.status).json({ success: false, error: caller.error });
+  }
+  const sourceRaw = typeof req.body?.source === 'string' ? req.body.source.trim().slice(0, 60) : '';
+  const result = cancelActiveAlarm(caller.actor, sourceRaw || caller.defaultSource);
+  res.json({
+    success: result.ok,
+    action: 'cancel',
+    activeAlarm: null,
+    tool: result.tool,
+    error: result.error,
+    message: 'Alarm został odwołany i wyciszony.',
+  });
+});
+
+app.post('/api/alarms/trigger', requireAnyPermission(['manual_bell']), (req: Request, res: Response) => {
+  const rawBtnId = typeof req.body?.buttonId === 'string' ? req.body.buttonId.trim() : '';
+  const validIds: AlarmButtonId[] = ['alarm_1', 'alarm_2', 'alarm_3', 'alarm_cancel'];
+  if (!validIds.includes(rawBtnId as AlarmButtonId)) {
+    return res.status(400).json({ success: false, error: 'Nieprawidłowy identyfikator przycisku alarmowego.' });
+  }
+  const actor = getRequestActor(req, 'Operator');
+  const result = triggerAlarmByButton(rawBtnId as AlarmButtonId, actor, 'Panel WWW');
+  if (!result.button || !result.button.enabled) {
+    return res.status(400).json({ success: false, error: result.error || 'Przycisk niedostępny.' });
+  }
+  res.json({
+    success: result.ok,
+    action: result.action,
+    activeAlarm: result.activeAlarm,
+    tool: result.tool,
+    error: result.error,
+    message:
+      result.action === 'cancel'
+        ? `Wykonano: ${result.button.label}`
+        : `Uruchomiono alarm: ${result.button.label}`,
+  });
+});
+
+app.post('/api/alarms/cancel', requireAnyPermission(['manual_bell']), (req: Request, res: Response) => {
+  const actor = getRequestActor(req, 'Operator');
+  const result = cancelActiveAlarm(actor, 'Panel WWW');
+  res.json({
+    success: result.ok,
+    action: 'cancel',
+    activeAlarm: null,
+    tool: result.tool,
+    error: result.error,
+    message: 'Alarm został odwołany.',
+  });
+});
+
+app.post(
+  '/api/alarms/regenerate-key',
+  requireAnyPermission(['manual_bell', 'schedules_edit']),
+  (req: Request, res: Response) => {
+    const alarmCfg = getAlarmSystemConfig();
+    const nextKey = generateRpiAlarmToken();
+    config.alarmConfig = {
+      ...alarmCfg,
+      rpiApiKey: nextKey,
+    };
+    fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
+
+    appendHistoryEvent({
+      idPrefix: 'alm_key',
+      bellType: 'settings_change',
+      title: 'Wygenerowano nowy klucz API dla panelu RPi',
+      soundName: 'Panel Dotykowy Raspberry Pi',
+      status: 'simulated',
+      details: 'Poprzedni klucz dostępowy panelu dotykowego RPi został unieważniony',
+      username: getRequestActor(req, 'Operator'),
+    });
+
+    res.json({
+      success: true,
+      rpiApiKey: nextKey,
+    });
+  }
+);
 
 // 4. Test speaker audio output (Protected)
 app.post('/api/test-audio', requireAnyPermission(['manual_bell', 'volume_edit']), async (req: Request, res: Response) => {
@@ -4923,7 +5522,7 @@ app.post('/api/sounds/upload', requireAnyPermission(['sounds_manage']), (req: Re
 
       if (needsReencode) {
         trimAudioFileWithFfmpeg(tmpInputPath, targetPath, safeExt, startSec, clampedEnd, Boolean(fadeOut));
-        trimInfoText = ` | Przycięto: ${startSec.toFixed(1)}s–${clampedEnd.toFixed(1)}s${fadeOut ? ' (wyciszenie końca)' : ''}`;
+        trimInfoText = ` | Przycięto: ${startSec.toFixed(2)}s–${clampedEnd.toFixed(2)}s${fadeOut ? ' (wyciszenie końca)' : ''}`;
       } else {
         fs.copyFileSync(tmpInputPath, targetPath);
       }

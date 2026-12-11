@@ -68,6 +68,16 @@ function getBellTypeMeta(type: BellType): { label: string; badgeClass: string } 
         label: 'Sygnał alarmowy',
         badgeClass: 'bg-rose-950/60 border-rose-700/70 text-rose-300',
       };
+    case 'alarm_trigger':
+      return {
+        label: 'Wyzwolenie alarmu',
+        badgeClass: 'bg-rose-950/80 border-rose-500 text-rose-200 font-bold',
+      };
+    case 'alarm_cancel':
+      return {
+        label: 'Odwołanie alarmu',
+        badgeClass: 'bg-emerald-950/60 border-emerald-600 text-emerald-200 font-semibold',
+      };
     case 'radio_start':
       return {
         label: 'Radio - Start',
@@ -137,6 +147,7 @@ export const LogsView: React.FC<LogsViewProps> = ({ history, onClearHistory }) =
   const [dateFrom, setDateFrom] = useState<string>('');
   const [dateTo, setDateTo] = useState<string>('');
   const [searchQuery, setSearchQuery] = useState('');
+  const [confirmClear, setConfirmClear] = useState(false);
 
   const availableUsers = useMemo(() => {
     const set = new Set<string>();
@@ -274,14 +285,38 @@ export const LogsView: React.FC<LogsViewProps> = ({ history, onClearHistory }) =
             <span>Eksportuj do CSV</span>
           </button>
 
-          <button
-            onClick={onClearHistory}
-            disabled={history.length === 0}
-            className="px-3.5 py-2 text-xs font-medium text-rose-300 bg-rose-950/40 hover:bg-rose-900/60 border border-rose-800/60 rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 disabled:opacity-40"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-            <span>Wyczyść Dziennik</span>
-          </button>
+          {confirmClear ? (
+            <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-rose-950/70 border border-rose-700 text-xs">
+              <span className="text-rose-200 font-medium">Wyczyścić historię?</span>
+              <button
+                type="button"
+                onClick={async () => {
+                  setConfirmClear(false);
+                  await onClearHistory();
+                }}
+                className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold cursor-pointer"
+              >
+                Potwierdź
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmClear(false)}
+                className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+              >
+                Anuluj
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setConfirmClear(true)}
+              disabled={history.length === 0}
+              className="px-3.5 py-2 text-xs font-medium text-rose-300 bg-rose-950/40 hover:bg-rose-900/60 border border-rose-800/60 rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 disabled:opacity-40"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Wyczyść Dziennik</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -297,6 +332,8 @@ export const LogsView: React.FC<LogsViewProps> = ({ history, onClearHistory }) =
               { id: 'lesson_end', label: 'Na Przerwę' },
               { id: 'warning', label: 'Przywoławcze' },
               { id: 'manual', label: 'Ręczne' },
+              { id: 'alarm_trigger', label: 'Alarmy (!)' },
+              { id: 'alarm_cancel', label: 'Odwołania alarmu' },
               { id: 'bell_draw', label: 'Losowanie / Zmiana' },
               { id: 'file_add', label: 'Pliki (+)' },
               { id: 'file_delete', label: 'Pliki (-)' },
