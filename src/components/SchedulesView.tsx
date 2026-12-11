@@ -14,6 +14,7 @@ import {
   ArrowDown,
   Power,
   RotateCcw,
+  FileDown,
 } from 'lucide-react';
 import {
   AmplifierRule,
@@ -24,6 +25,7 @@ import {
   SystemStatus,
 } from '../types/bell';
 import { bellPlayer } from '../utils/audioPlayer';
+import { exportScheduleProfileToPdf } from '../utils/schedulePdfExport';
 
 interface SchedulesViewProps {
   config: AppConfig;
@@ -68,6 +70,8 @@ export const SchedulesView: React.FC<SchedulesViewProps> = ({
   const [isSaving, setIsSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [showGenerator, setShowGenerator] = useState(false);
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
+  const [pdfError, setPdfError] = useState<string | null>(null);
 
   const weekDays = [
     { key: 1, name: 'Poniedziałek', short: 'Pn' },
@@ -386,6 +390,25 @@ export const SchedulesView: React.FC<SchedulesViewProps> = ({
     }
   };
 
+  const handleDownloadPdf = async () => {
+    if (!currentProfile || isExportingPdf) return;
+    setPdfError(null);
+    setIsExportingPdf(true);
+    try {
+      await exportScheduleProfileToPdf({
+        profile: currentProfile,
+        schoolName: config.schoolName,
+        schoolSubtitle: config.schoolSubtitle,
+        weekMapping: localWeekMapping,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Nie udało się wygenerować pliku PDF.';
+      setPdfError(msg);
+    } finally {
+      setIsExportingPdf(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Top Controls: Profile Selection & Management */}
@@ -402,6 +425,17 @@ export const SchedulesView: React.FC<SchedulesViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleDownloadPdf}
+              disabled={isExportingPdf || !currentProfile}
+              title="Pobierz gotowy harmonogram lekcji w formacie A4 PDF do wydruku (np. do pokoju nauczycielskiego)"
+              className="px-3 py-1.5 text-xs font-medium text-emerald-300 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
+            >
+              <FileDown className="w-3.5 h-3.5" />
+              <span>{isExportingPdf ? 'Generowanie PDF...' : 'Pobierz PDF'}</span>
+            </button>
+
             <button
               onClick={() => setShowGenerator(!showGenerator)}
               className="px-3 py-1.5 text-xs font-medium text-amber-300 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 rounded-lg transition-colors cursor-pointer flex items-center gap-1.5"
@@ -436,6 +470,12 @@ export const SchedulesView: React.FC<SchedulesViewProps> = ({
             </button>
           </div>
         </div>
+
+        {pdfError && (
+          <div className="px-3 py-2 rounded-lg bg-rose-950/60 border border-rose-700/70 text-rose-200 text-xs">
+            {pdfError}
+          </div>
+        )}
 
         {/* Profile Tabs & Details */}
         <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-center">

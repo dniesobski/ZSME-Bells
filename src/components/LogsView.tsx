@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   History,
   Download,
@@ -10,8 +10,15 @@ import {
   CalendarClock,
   User,
   RotateCcw,
+  ChevronLeft,
+  ChevronRight,
+  ChevronsLeft,
+  ChevronsRight,
 } from 'lucide-react';
 import { BellHistoryEntry, BellType } from '../types/bell';
+
+const PAGE_SIZE_OPTIONS = [10, 20, 50, 100] as const;
+type PageSizeOption = (typeof PAGE_SIZE_OPTIONS)[number];
 
 interface LogsViewProps {
   history: BellHistoryEntry[];
@@ -148,6 +155,8 @@ export const LogsView: React.FC<LogsViewProps> = ({ history, onClearHistory }) =
   const [dateTo, setDateTo] = useState<string>('');
   const [searchQuery, setSearchQuery] = useState('');
   const [confirmClear, setConfirmClear] = useState(false);
+  const [pageSize, setPageSize] = useState<PageSizeOption>(20);
+  const [currentPage, setCurrentPage] = useState<number>(1);
 
   const availableUsers = useMemo(() => {
     const set = new Set<string>();
@@ -231,6 +240,42 @@ export const LogsView: React.FC<LogsViewProps> = ({ history, onClearHistory }) =
 
   const hasActiveFilters =
     filterType !== 'all' || filterUser !== 'all' || Boolean(dateFrom) || Boolean(dateTo) || Boolean(searchQuery.trim());
+
+  const totalPages = Math.max(1, Math.ceil(filteredHistory.length / pageSize));
+  const safePage = Math.min(Math.max(1, currentPage), totalPages);
+  const pageStartIndex = (safePage - 1) * pageSize;
+  const pageEndIndex = Math.min(filteredHistory.length, pageStartIndex + pageSize);
+
+  const paginatedHistory = useMemo(
+    () => filteredHistory.slice(pageStartIndex, pageEndIndex),
+    [filteredHistory, pageStartIndex, pageEndIndex]
+  );
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [filterType, filterUser, dateFrom, dateTo, searchQuery, pageSize]);
+
+  useEffect(() => {
+    if (currentPage > totalPages) {
+      setCurrentPage(totalPages);
+    }
+  }, [currentPage, totalPages]);
+
+  const visiblePageNumbers = useMemo(() => {
+    if (totalPages <= 7) {
+      return Array.from({ length: totalPages }, (_, i) => i + 1);
+    }
+    const pages: (number | 'ellipsis')[] = [1];
+    const left = Math.max(2, safePage - 1);
+    const right = Math.min(totalPages - 1, safePage + 1);
+    if (left > 2) pages.push('ellipsis');
+    for (let p = left; p <= right; p++) {
+      pages.push(p);
+    }
+    if (right < totalPages - 1) pages.push('ellipsis');
+    pages.push(totalPages);
+    return pages;
+  }, [safePage, totalPages]);
 
   const handleExportCSV = () => {
     const headers = ['Data', 'Godzina', 'Użytkownik', 'Typ', 'Zdarzenie', 'Obiekt / Melodia', 'Status', 'Szczegóły'];
@@ -463,6 +508,42 @@ export const LogsView: React.FC<LogsViewProps> = ({ history, onClearHistory }) =
 
       {/* Table */}
       <div className="bg-slate-800/80 border border-slate-700/80 rounded-xl p-5 shadow-sm space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-700/60 text-xs">
+          <div className="text-slate-300 font-mono tabular-nums">
+            {filteredHistory.length === 0 ? (
+              <span>Brak pasujących wpisów</span>
+            ) : (
+              <span>
+                Pokazywane:{' '}
+                <strong className="text-amber-300">
+                  {pageStartIndex + 1}–{pageEndIndex}
+                </strong>{' '}
+                z <strong className="text-white">{filteredHistory.length}</strong> wpisów
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span className="text-slate-400">Wpisów na stronę:</span>
+            <div className="flex items-center gap-1 bg-slate-900 border border-slate-700 rounded-lg p-0.5">
+              {PAGE_SIZE_OPTIONS.map((size) => (
+                <button
+                  key={size}
+                  type="button"
+                  onClick={() => setPageSize(size)}
+                  className={`px-2.5 py-1 rounded text-[11px] font-mono transition-colors cursor-pointer ${
+                    pageSize === size
+                      ? 'bg-amber-400 text-slate-950 font-bold'
+                      : 'text-slate-300 hover:text-white hover:bg-slate-800'
+                  }`}
+                >
+                  {size}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
         {filteredHistory.length === 0 ? (
           <div className="p-8 text-center text-xs text-slate-400">
             Brak zdarzeń spełniających wybrane kryteria wyszukiwania lub zakres dat i godzin.
@@ -482,7 +563,7 @@ export const LogsView: React.FC<LogsViewProps> = ({ history, onClearHistory }) =
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-700/50">
-                {filteredHistory.map((item) => {
+                {paginatedHistory.map((item) => {
                   const typeMeta = getBellTypeMeta(item.bellType);
                   const actor = item.username?.trim() || 'System';
                   const isAuditEvent = AUDIT_EVENT_TYPES.has(item.bellType);
@@ -543,6 +624,76 @@ export const LogsView: React.FC<LogsViewProps> = ({ history, onClearHistory }) =
                 })}
               </tbody>
             </table>
+          </div>
+        )}
+
+        {filteredHistory.length > 0 && (
+          <div className="pt-3 border-t border-slate-700/60 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="text-slate-400 font-mono tabular-nums">
+              Strona <strong className="text-white">{safePage}</strong> z{' '}
+              <strong className="text-white">{totalPages}</strong>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1">
+              <button
+                type="button"
+                disabled={safePage <= 1}
+                onClick={() => setCurrentPage(1)}
+                title="Pierwsza strona"
+                className="p-1.5 rounded bg-slate-900 hover:bg-slate-700 border border-slate-700 text-slate-300 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+              >
+                <ChevronsLeft className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={safePage <= 1}
+                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                className="px-2.5 py-1 rounded bg-slate-900 hover:bg-slate-700 border border-slate-700 text-slate-300 flex items-center gap-1 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Poprzednia</span>
+              </button>
+
+              {visiblePageNumbers.map((pageItem, idx) =>
+                pageItem === 'ellipsis' ? (
+                  <span key={`ell_${idx}`} className="px-2 text-slate-500 font-mono">
+                    …
+                  </span>
+                ) : (
+                  <button
+                    key={pageItem}
+                    type="button"
+                    onClick={() => setCurrentPage(pageItem)}
+                    className={`min-w-[2rem] px-2 py-1 rounded font-mono border transition-colors cursor-pointer ${
+                      pageItem === safePage
+                        ? 'bg-amber-400 border-amber-300 text-slate-950 font-bold'
+                        : 'bg-slate-900 hover:bg-slate-700 border-slate-700 text-slate-300'
+                    }`}
+                  >
+                    {pageItem}
+                  </button>
+                )
+              )}
+
+              <button
+                type="button"
+                disabled={safePage >= totalPages}
+                onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                className="px-2.5 py-1 rounded bg-slate-900 hover:bg-slate-700 border border-slate-700 text-slate-300 flex items-center gap-1 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+              >
+                <span className="hidden sm:inline">Następna</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={safePage >= totalPages}
+                onClick={() => setCurrentPage(totalPages)}
+                title="Ostatnia strona"
+                className="p-1.5 rounded bg-slate-900 hover:bg-slate-700 border border-slate-700 text-slate-300 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+              >
+                <ChevronsRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
         )}
       </div>
