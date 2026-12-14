@@ -122,6 +122,10 @@ export interface SoundTrack {
   syncedFromRemote?: boolean;
   sizeBytes?: number;
   folderId?: string | null;
+  isNormalized?: boolean;
+  normalizedLufs?: number;
+  originalLufs?: number;
+  normalizedAt?: string;
 }
 
 export interface RemoteBellFile {
@@ -211,6 +215,8 @@ export interface AppConfig {
   audioDevice: string; // default or hw:0,0
   muteUntil?: string | null; // ISO string for temporary mute
   soundFadeInMs: number;
+  audioNormalizationEnabled?: boolean;
+  audioNormalizationTargetLufs?: number;
   playWarningOnBreakEnd: boolean;
   // Radio internetowe na przerwach
   radioEnabled: boolean;

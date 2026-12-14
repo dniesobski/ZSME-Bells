@@ -936,8 +936,15 @@ export const SchedulesView: React.FC<SchedulesViewProps> = ({
                         </select>
                         <button
                           type="button"
-                          onClick={() => bellPlayer.playSound(item.startSoundId, { volume: 0.6 })}
-                          className="p-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-200"
+                          onClick={() => {
+                            const snd = sounds.find((s) => s.id === item.startSoundId);
+                            void bellPlayer.playSound(item.startSoundId, {
+                              volume: 0.6,
+                              fileUrl: snd?.fileUrl,
+                              audioData: snd?.audioData,
+                            });
+                          }}
+                          className="p-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-200 cursor-pointer"
                           title="Podgląd"
                         >
                           <Play className="w-3 h-3 fill-current" />
@@ -961,8 +968,15 @@ export const SchedulesView: React.FC<SchedulesViewProps> = ({
                         </select>
                         <button
                           type="button"
-                          onClick={() => bellPlayer.playSound(item.endSoundId, { volume: 0.6 })}
-                          className="p-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-200"
+                          onClick={() => {
+                            const snd = sounds.find((s) => s.id === item.endSoundId);
+                            void bellPlayer.playSound(item.endSoundId, {
+                              volume: 0.6,
+                              fileUrl: snd?.fileUrl,
+                              audioData: snd?.audioData,
+                            });
+                          }}
+                          className="p-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-200 cursor-pointer"
                           title="Podgląd"
                         >
                           <Play className="w-3 h-3 fill-current" />

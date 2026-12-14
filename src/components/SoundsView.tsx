@@ -159,6 +159,9 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
   const [confirmDeleteSoundId, setConfirmDeleteSoundId] = useState<string | null>(null);
   const [folderMsg, setFolderMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [remoteTargetFolderId, setRemoteTargetFolderId] = useState<string>('');
+  const [isNormalizingAll, setIsNormalizingAll] = useState(false);
+  const [normalizingSoundId, setNormalizingSoundId] = useState<string | null>(null);
+  const [normFeedbackMsg, setNormFeedbackMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   // Remote directory browser & sync state
   const [remoteUrl, setRemoteUrl] = useState<string>(
@@ -698,6 +701,62 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
       });
     } finally {
       setMovingSoundId(null);
+    }
+  };
+
+  const handleNormalizeAllSounds = async (force: boolean = false) => {
+    if (isNormalizingAll) return;
+    setIsNormalizingAll(true);
+    setNormFeedbackMsg(null);
+    try {
+      const res = await apiFetch('/api/sounds/normalize-all', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        throw new Error(data?.error || 'Nie udało się wyrównać głośności.');
+      }
+      await onRefreshSounds();
+      setNormFeedbackMsg({
+        type: 'success',
+        text: `Wyrównano głośność ${data.normalizedCount} plików do ${data.targetLufs} LUFS (już zgodne: ${data.skippedCount}).`,
+      });
+    } catch (err: any) {
+      setNormFeedbackMsg({
+        type: 'error',
+        text: err?.message || 'Błąd wyrównywania głośności.',
+      });
+    } finally {
+      setIsNormalizingAll(false);
+    }
+  };
+
+  const handleNormalizeSingleSound = async (soundId: string) => {
+    if (normalizingSoundId) return;
+    setNormalizingSoundId(soundId);
+    setNormFeedbackMsg(null);
+    try {
+      const res = await apiFetch(`/api/sounds/${encodeURIComponent(soundId)}/normalize`, {
+        method: 'POST',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        throw new Error(data?.error || 'Nie udało się wyrównać głośności pliku.');
+      }
+      await onRefreshSounds();
+      setNormFeedbackMsg({
+        type: 'success',
+        text: `Wyrównano głośność dzwonka do ${data.targetLufs} LUFS.`,
+      });
+    } catch (err: any) {
+      setNormFeedbackMsg({
+        type: 'error',
+        text: err?.message || 'Błąd normalizacji dzwonka.',
+      });
+    } finally {
+      setNormalizingSoundId(null);
     }
   };
 
@@ -1394,7 +1453,8 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
                 Katalog Internetowy Dzwonków (Pobieranie i Synchronizacja)
               </h3>
               <p className="text-xs text-slate-400 mt-0.5">
-                Sprawdź pliki MP3/WAV/OGG na serwerze WWW, pobierz wybrane dźwięki lub zsynchronizuj kontroler ze stroną (dodawanie nowych i usuwanie starych)
+                Sprawdź pliki MP3/WAV/OGG na serwerze WWW, pobierz wybrane dźwięki lub zsynchronizuj kontroler ze stroną (pobrane pliki są automatycznie wyrównywane głośnością do{' '}
+                {config.audioNormalizationTargetLufs ?? -14} LUFS przed pierwszym odtworzeniem)
               </p>
             </div>
           </div>
@@ -3180,8 +3240,50 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
                   : `Katalog: ${folderById.get(activeFolderFilter)?.name || ''} (${filteredCustomSounds.length})`}
               </h3>
             </div>
-            <span className="text-xs text-slate-400">Zapisane w /data/sounds/</span>
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className={`px-2 py-0.5 rounded text-[10px] font-mono border ${
+                  config.audioNormalizationEnabled !== false
+                    ? 'bg-emerald-950/60 border-emerald-800 text-emerald-300'
+                    : 'bg-slate-900 border-slate-700 text-slate-400'
+                }`}
+                title="Normalizacja głośności EBU R128 przy wgrywaniu, pobieraniu z WWW i przed odtwarzaniem"
+              >
+                {config.audioNormalizationEnabled !== false
+                  ? `Auto-norm: ${config.audioNormalizationTargetLufs ?? -14} LUFS`
+                  : 'Normalizacja wył.'}
+              </span>
+              <button
+                type="button"
+                disabled={isNormalizingAll || custom.length === 0}
+                onClick={() => handleNormalizeAllSounds(true)}
+                title="Wyrównaj poziom głośności wszystkich dzwonków do docelowej wartości LUFS"
+                className="px-2.5 py-1 rounded bg-slate-900 hover:bg-slate-700 border border-slate-700 text-emerald-300 text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-40 flex items-center gap-1"
+              >
+                <RefreshCw className={`w-3 h-3 ${isNormalizingAll ? 'animate-spin' : ''}`} />
+                <span>{isNormalizingAll ? 'Wyrównywanie...' : 'Wyrównaj głośność'}</span>
+              </button>
+            </div>
           </div>
+
+          {normFeedbackMsg && (
+            <div
+              className={`p-2.5 rounded-lg border text-xs flex items-center justify-between gap-2 ${
+                normFeedbackMsg.type === 'error'
+                  ? 'bg-rose-950/50 border-rose-800 text-rose-200'
+                  : 'bg-emerald-950/50 border-emerald-800 text-emerald-200'
+              }`}
+            >
+              <span>{normFeedbackMsg.text}</span>
+              <button
+                type="button"
+                onClick={() => setNormFeedbackMsg(null)}
+                className="text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
 
           {filteredCustomSounds.length === 0 ? (
             <div className="p-8 text-center text-xs text-slate-400 bg-slate-900/40 border border-slate-800 rounded-lg">
@@ -3230,6 +3332,28 @@ export const SoundsView: React.FC<SoundsViewProps> = ({
                             <span className="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 text-slate-400 text-[10px] font-mono">
                               {sound.durationSeconds.toFixed(1)}s
                             </span>
+                          )}
+                          {sound.isNormalized ? (
+                            <span
+                              title={
+                                typeof sound.originalLufs === 'number'
+                                  ? `Wyrównano z ${sound.originalLufs.toFixed(1)} LUFS do ${sound.normalizedLufs ?? -14} LUFS`
+                                  : `Znormalizowano do ${sound.normalizedLufs ?? -14} LUFS`
+                              }
+                              className="px-1.5 py-0.5 rounded bg-emerald-950/60 border border-emerald-800 text-emerald-300 text-[10px] font-mono"
+                            >
+                              {sound.normalizedLufs ?? -14} LUFS
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={normalizingSoundId === sound.id}
+                              onClick={() => handleNormalizeSingleSound(sound.id)}
+                              title="Wyrównaj głośność tego pliku teraz (wyrówna się również automatycznie przed pierwszym odtworzeniem)"
+                              className="px-1.5 py-0.5 rounded bg-amber-950/60 hover:bg-amber-900/60 border border-amber-700/80 text-amber-300 text-[10px] font-medium cursor-pointer disabled:opacity-50"
+                            >
+                              {normalizingSoundId === sound.id ? 'Wyrównywanie...' : 'Wyrównaj głośność'}
+                            </button>
                           )}
                         </div>
                         <div className="text-[11px] text-slate-400 truncate">

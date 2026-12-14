@@ -4,8 +4,11 @@ import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
 import { ChildProcess, exec, execFile, execFileSync, execSync, spawn } from 'child_process';
+import { promisify } from 'util';
 import dns from 'node:dns/promises';
 import net from 'node:net';
+
+const execFileAsync = promisify(execFile);
 import {
   DEFAULT_ALARM_CONFIG,
   DEFAULT_BELL_RANDOMIZER_CONFIG,
@@ -83,6 +86,7 @@ const CUSTOM_SOUNDS_FILE = path.resolve(DATA_DIR, 'custom_sounds.json');
 const AUTH_FILE = path.resolve(DATA_DIR, 'auth.json');
 const GIT_CONFIG_FILE = path.resolve(DATA_DIR, 'git_repo.json');
 const TELEMETRY_FILE = path.resolve(DATA_DIR, 'telemetry.json');
+const PRESETS_NORM_MARKER_FILE = path.resolve(SOUNDS_DIR, '.presets_norm.json');
 
 // Ensure data directories exist
 if (!fs.existsSync(DATA_DIR)) {
@@ -110,8 +114,36 @@ for (const preset of PRESET_SOUNDS) {
   }
 }
 
-// Serve audio and TV slideshow media files statically
-app.use('/sounds', express.static(SOUNDS_DIR));
+// Serve audio and TV slideshow media files statically (ensure un-normalized files are normalized before first browser play)
+app.use('/sounds', async (req: Request, _res: Response, next: NextFunction) => {
+  try {
+    if (isAudioNormalizationEnabled() && hasFfmpegTools()) {
+      const cleanName = decodeURIComponent(path.basename(req.path || ''));
+      if (cleanName) {
+        const targetLufs = getAudioNormalizationTargetLufs();
+        const customMatch = customSounds.find(
+          (s) => s.filename && path.basename(s.filename).toLowerCase() === cleanName.toLowerCase()
+        );
+        if (customMatch && (!customMatch.isNormalized || customMatch.normalizedLufs !== targetLufs)) {
+          await normalizeInPlaceCustomSoundAsync(customMatch.id, false);
+        } else if (PRESET_SOUNDS.some((p) => `${p.id}.wav`.toLowerCase() === cleanName.toLowerCase())) {
+          await ensurePresetSoundsNormalizedAsync(false);
+        }
+      }
+    }
+  } catch {
+    // Non-fatal fallback: serve existing audio file
+  }
+  next();
+});
+app.use(
+  '/sounds',
+  express.static(SOUNDS_DIR, {
+    setHeaders: (res) => {
+      res.setHeader('Cache-Control', 'no-cache');
+    },
+  })
+);
 app.use(
   '/tv-media',
   express.static(TV_MEDIA_DIR, {
@@ -759,10 +791,16 @@ function resolveSoundFilePath(soundId: string): string | null {
 }
 
 // Audio playback on Linux
-function playSoundOnLinux(
+async function playSoundOnLinux(
   soundId: string,
   volumePercent: number = 80
 ): Promise<{ success: boolean; tool: string; error?: string }> {
+  try {
+    await ensureSoundNormalizedBeforePlay(soundId);
+  } catch (normErr: any) {
+    console.warn(`[ZSMEBellController - AudioNorm] Pominięto normalizację przed odtwarzaniem ${soundId}:`, normErr?.message || normErr);
+  }
+
   return new Promise((resolve) => {
     const filePath = resolveSoundFilePath(soundId);
     if (!filePath) {
@@ -1703,9 +1741,50 @@ function sanitizeBellFolders(raw: unknown): BellFolder[] | null {
   return result;
 }
 
-function probeAudioDurationSeconds(filePath: string): number {
+function getAudioCodecArgs(targetExt: string): string[] {
+  switch (targetExt.toLowerCase()) {
+    case '.wav':
+      return ['-c:a', 'pcm_s16le'];
+    case '.ogg':
+      return ['-c:a', 'libvorbis', '-q:a', '4'];
+    case '.m4a':
+      return ['-c:a', 'aac', '-b:a', '192k'];
+    case '.aac':
+      return ['-c:a', 'aac', '-b:a', '192k', '-f', 'adts'];
+    case '.flac':
+      return ['-c:a', 'flac'];
+    case '.mp3':
+    default:
+      return ['-c:a', 'libmp3lame', '-q:a', '2'];
+  }
+}
+
+let cachedHasFfmpeg: boolean | null = null;
+function hasFfmpegTools(): boolean {
+  if (cachedHasFfmpeg !== null) return cachedHasFfmpeg;
   try {
-    const out = execFileSync(
+    execFileSync('ffmpeg', ['-version'], { timeout: 4000, stdio: 'pipe' });
+    execFileSync('ffprobe', ['-version'], { timeout: 4000, stdio: 'pipe' });
+    cachedHasFfmpeg = true;
+  } catch {
+    cachedHasFfmpeg = false;
+  }
+  return cachedHasFfmpeg;
+}
+
+function isAudioNormalizationEnabled(): boolean {
+  return config.audioNormalizationEnabled !== false;
+}
+
+function getAudioNormalizationTargetLufs(): number {
+  const raw = Number(config.audioNormalizationTargetLufs);
+  if (!Number.isFinite(raw)) return -14;
+  return Math.max(-24, Math.min(-8, Math.round(raw)));
+}
+
+async function probeAudioDurationSecondsAsync(filePath: string): Promise<number> {
+  try {
+    const { stdout } = await execFileAsync(
       'ffprobe',
       [
         '-v',
@@ -1718,7 +1797,7 @@ function probeAudioDurationSeconds(filePath: string): number {
       ],
       { timeout: 10000, encoding: 'utf-8' }
     );
-    const val = parseFloat(String(out).trim());
+    const val = parseFloat(String(stdout).trim());
     if (Number.isFinite(val) && val > 0) {
       return Math.round(val * 100) / 100;
     }
@@ -1726,53 +1805,585 @@ function probeAudioDurationSeconds(filePath: string): number {
   return 0;
 }
 
-function trimAudioFileWithFfmpeg(
+async function probeAudioSampleRateAsync(filePath: string): Promise<number> {
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      [
+        '-v',
+        'error',
+        '-select_streams',
+        'a:0',
+        '-show_entries',
+        'stream=sample_rate',
+        '-of',
+        'default=noprint_wrappers=1:nokey=1',
+        filePath,
+      ],
+      { timeout: 8000, encoding: 'utf-8' }
+    );
+    const rate = parseInt(String(stdout).trim(), 10);
+    if (Number.isFinite(rate) && rate >= 22050 && rate <= 48000) {
+      return rate;
+    }
+    if (Number.isFinite(rate) && rate > 48000) {
+      return 48000;
+    }
+  } catch {}
+  return 44100;
+}
+
+interface LoudnormStats {
+  input_i: string;
+  input_tp: string;
+  input_lra: string;
+  input_thresh: string;
+  target_offset: string;
+  inputI: number;
+  inputTp: number;
+}
+
+async function measureLoudnormPass1Async(
   inputPath: string,
-  outputPath: string,
-  targetExt: string,
-  startSec: number,
-  endSec: number,
-  fadeOut: boolean
-): void {
-  const durationSec = Math.max(0.3, endSec - startSec);
-  const args: string[] = [
-    '-y',
-    '-ss',
-    startSec.toFixed(3),
-    '-to',
-    endSec.toFixed(3),
-    '-i',
+  targetLufs: number
+): Promise<LoudnormStats | null> {
+  try {
+    const result = await execFileAsync(
+      'ffmpeg',
+      [
+        '-hide_banner',
+        '-i',
+        inputPath,
+        '-vn',
+        '-af',
+        `loudnorm=I=${targetLufs}:TP=-1.5:LRA=11:print_format=json`,
+        '-f',
+        'null',
+        '-',
+      ],
+      { timeout: 45000, encoding: 'utf-8', maxBuffer: 4 * 1024 * 1024 }
+    );
+    const stderr = String(result.stderr || '');
+    const match = stderr.match(/\{[\s\S]*\}/);
+    if (!match) return null;
+    const parsed = JSON.parse(match[0]);
+    const inputI = parseFloat(parsed.input_i);
+    const inputTp = parseFloat(parsed.input_tp);
+    const inputLra = parseFloat(parsed.input_lra);
+    const inputThresh = parseFloat(parsed.input_thresh);
+    const targetOffset = parseFloat(parsed.target_offset);
+    if (
+      !Number.isFinite(inputI) ||
+      !Number.isFinite(inputTp) ||
+      !Number.isFinite(inputLra) ||
+      !Number.isFinite(inputThresh) ||
+      !Number.isFinite(targetOffset) ||
+      inputI <= -60
+    ) {
+      return null;
+    }
+    return {
+      input_i: String(parsed.input_i),
+      input_tp: String(parsed.input_tp),
+      input_lra: String(parsed.input_lra),
+      input_thresh: String(parsed.input_thresh),
+      target_offset: String(parsed.target_offset),
+      inputI,
+      inputTp,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function measureMaxVolumeDbAsync(inputPath: string): Promise<number | null> {
+  try {
+    const result = await execFileAsync(
+      'ffmpeg',
+      ['-hide_banner', '-i', inputPath, '-vn', '-af', 'volumedetect', '-f', 'null', '-'],
+      { timeout: 20000, encoding: 'utf-8', maxBuffer: 2 * 1024 * 1024 }
+    );
+    const match = String(result.stderr || '').match(/max_volume:\s*([-+]?\d+(?:\.\d+)?)\s*dB/i);
+    if (!match) return null;
+    const val = parseFloat(match[1]);
+    return Number.isFinite(val) ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+async function normalizeAndProcessAudioFileAsync(options: {
+  inputPath: string;
+  outputPath: string;
+  targetExt: string;
+  targetLufs: number;
+  normalize: boolean;
+  trimStartSec?: number;
+  trimEndSec?: number;
+  fadeOut?: boolean;
+}): Promise<{
+  normalized: boolean;
+  skippedReencode: boolean;
+  originalLufs?: number;
+  normalizedLufs?: number;
+}> {
+  const {
     inputPath,
-    '-vn',
-  ];
+    outputPath,
+    targetExt,
+    targetLufs,
+    normalize,
+    trimStartSec,
+    trimEndSec,
+    fadeOut = false,
+  } = options;
 
-  if (fadeOut && durationSec >= 1.5) {
-    const fadeDuration = Math.min(1.0, durationSec * 0.35);
-    const fadeStart = Math.max(0, durationSec - fadeDuration);
-    args.push('-af', `afade=t=out:st=${fadeStart.toFixed(3)}:d=${fadeDuration.toFixed(3)}`);
+  const hasTrim =
+    typeof trimStartSec === 'number' &&
+    typeof trimEndSec === 'number' &&
+    Number.isFinite(trimStartSec) &&
+    Number.isFinite(trimEndSec) &&
+    trimEndSec > trimStartSec;
+
+  if (!hasFfmpegTools()) {
+    if (inputPath !== outputPath) {
+      fs.copyFileSync(inputPath, outputPath);
+    }
+    return { normalized: false, skippedReencode: true };
   }
 
-  switch (targetExt.toLowerCase()) {
-    case '.wav':
-      args.push('-c:a', 'pcm_s16le');
-      break;
-    case '.ogg':
-      args.push('-c:a', 'libvorbis', '-q:a', '4');
-      break;
-    case '.m4a':
-      args.push('-c:a', 'aac', '-b:a', '192k');
-      break;
-    case '.flac':
-      args.push('-c:a', 'flac');
-      break;
-    case '.mp3':
-    default:
-      args.push('-c:a', 'libmp3lame', '-q:a', '2');
-      break;
+  let workingInputPath = inputPath;
+  let tmpTrimWavPath: string | null = null;
+
+  try {
+    let trimmedDurationSec = 0;
+    if (hasTrim) {
+      trimmedDurationSec = Math.max(0.3, trimEndSec! - trimStartSec!);
+      if (!normalize) {
+        const args: string[] = [
+          '-y',
+          '-ss',
+          trimStartSec!.toFixed(3),
+          '-to',
+          trimEndSec!.toFixed(3),
+          '-i',
+          inputPath,
+          '-vn',
+        ];
+        if (fadeOut && trimmedDurationSec >= 1.5) {
+          const fadeDuration = Math.min(1.0, trimmedDurationSec * 0.35);
+          const fadeStart = Math.max(0, trimmedDurationSec - fadeDuration);
+          args.push('-af', `afade=t=out:st=${fadeStart.toFixed(3)}:d=${fadeDuration.toFixed(3)}`);
+        }
+        args.push(...getAudioCodecArgs(targetExt), outputPath);
+        await execFileAsync('ffmpeg', args, { timeout: 45000 });
+        return { normalized: false, skippedReencode: false };
+      }
+
+      // Trim cleanly into lossless PCM WAV first so EBU R128 Pass 1 measures only the trimmed clip
+      tmpTrimWavPath = `${outputPath}.tmp_trim_${crypto.randomBytes(3).toString('hex')}.wav`;
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-ss',
+          trimStartSec!.toFixed(3),
+          '-to',
+          trimEndSec!.toFixed(3),
+          '-i',
+          inputPath,
+          '-vn',
+          '-c:a',
+          'pcm_s16le',
+          tmpTrimWavPath,
+        ],
+        { timeout: 45000 }
+      );
+      workingInputPath = tmpTrimWavPath;
+      trimmedDurationSec = (await probeAudioDurationSecondsAsync(workingInputPath)) || trimmedDurationSec;
+    }
+
+    if (!normalize) {
+      if (inputPath !== outputPath) {
+        fs.copyFileSync(inputPath, outputPath);
+      }
+      return { normalized: false, skippedReencode: true };
+    }
+
+    const sampleRate = await probeAudioSampleRateAsync(workingInputPath);
+    const stats = await measureLoudnormPass1Async(workingInputPath, targetLufs);
+
+    const fadeFilter =
+      hasTrim && fadeOut && trimmedDurationSec >= 1.5
+        ? (() => {
+            const fadeDuration = Math.min(1.0, trimmedDurationSec * 0.35);
+            const fadeStart = Math.max(0, trimmedDurationSec - fadeDuration);
+            return `afade=t=out:st=${fadeStart.toFixed(3)}:d=${fadeDuration.toFixed(3)}`;
+          })()
+        : null;
+
+    if (stats) {
+      const originalLufs = Math.round(stats.inputI * 10) / 10;
+      const alreadyCloseEnough =
+        !hasTrim &&
+        !fadeFilter &&
+        Math.abs(stats.inputI - targetLufs) <= 0.45 &&
+        stats.inputTp <= -1.0;
+
+      if (alreadyCloseEnough) {
+        if (workingInputPath !== outputPath) {
+          fs.copyFileSync(workingInputPath, outputPath);
+        }
+        return {
+          normalized: true,
+          skippedReencode: true,
+          originalLufs,
+          normalizedLufs: originalLufs,
+        };
+      }
+
+      const loudnormFilter =
+        `loudnorm=I=${targetLufs}:TP=-1.5:LRA=11:` +
+        `measured_I=${stats.input_i}:measured_TP=${stats.input_tp}:` +
+        `measured_LRA=${stats.input_lra}:measured_thresh=${stats.input_thresh}:` +
+        `offset=${stats.target_offset}:linear=true`;
+
+      const fullFilter = fadeFilter ? `${loudnormFilter},${fadeFilter}` : loudnormFilter;
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-i',
+          workingInputPath,
+          '-vn',
+          '-af',
+          fullFilter,
+          '-ar',
+          String(sampleRate),
+          ...getAudioCodecArgs(targetExt),
+          outputPath,
+        ],
+        { timeout: 60000 }
+      );
+
+      return {
+        normalized: true,
+        skippedReencode: false,
+        originalLufs,
+        normalizedLufs: targetLufs,
+      };
+    }
+
+    // Fallback for ultra-short clips (<1s) where gated LUFS returns -inf
+    const maxVolDb = await measureMaxVolumeDbAsync(workingInputPath);
+    let fallbackFilter = `loudnorm=I=${targetLufs}:TP=-1.5:LRA=11`;
+    if (maxVolDb !== null && maxVolDb > -60) {
+      const gainDb = Math.max(-20, Math.min(20, -1.5 - maxVolDb));
+      fallbackFilter = `volume=${gainDb.toFixed(2)}dB`;
+    }
+    const combinedFallback = fadeFilter ? `${fallbackFilter},${fadeFilter}` : fallbackFilter;
+    await execFileAsync(
+      'ffmpeg',
+      [
+        '-y',
+        '-i',
+        workingInputPath,
+        '-vn',
+        '-af',
+        combinedFallback,
+        '-ar',
+        String(sampleRate),
+        ...getAudioCodecArgs(targetExt),
+        outputPath,
+      ],
+      { timeout: 60000 }
+    );
+
+    return {
+      normalized: true,
+      skippedReencode: false,
+      normalizedLufs: targetLufs,
+    };
+  } finally {
+    if (tmpTrimWavPath && fs.existsSync(tmpTrimWavPath)) {
+      try {
+        fs.unlinkSync(tmpTrimWavPath);
+      } catch {}
+    }
+  }
+}
+
+const normalizationInFlight = new Map<string, Promise<boolean>>();
+let presetNormalizationPromise: Promise<void> | null = null;
+let batchNormalizationPromise: Promise<{
+  total: number;
+  normalizedCount: number;
+  skippedCount: number;
+  failedCount: number;
+  targetLufs: number;
+}> | null = null;
+
+async function normalizeInPlaceCustomSoundAsync(soundId: string, force: boolean = false): Promise<boolean> {
+  if (!hasFfmpegTools()) return false;
+  const existingJob = normalizationInFlight.get(soundId);
+  if (existingJob) {
+    return existingJob;
   }
 
-  args.push(outputPath);
-  execFileSync('ffmpeg', args, { timeout: 30000, stdio: 'pipe' });
+  const job = (async (): Promise<boolean> => {
+    const idx = customSounds.findIndex((s) => s.id === soundId);
+    if (idx === -1) return false;
+    const sound = customSounds[idx];
+    const targetLufs = getAudioNormalizationTargetLufs();
+
+    if (!force && sound.isNormalized && sound.normalizedLufs === targetLufs) {
+      return false;
+    }
+    if (!sound.filename) return false;
+
+    const filePath = path.resolve(SOUNDS_DIR, path.basename(sound.filename));
+    if (!filePath.startsWith(SOUNDS_DIR + path.sep) || !fs.existsSync(filePath)) {
+      return false;
+    }
+
+    const ext = path.extname(filePath).toLowerCase() || '.mp3';
+    const tmpOutPath = path.resolve(
+      SOUNDS_DIR,
+      `.tmp_norm_${sound.id}_${crypto.randomBytes(3).toString('hex')}${ext}`
+    );
+
+    try {
+      const outcome = await normalizeAndProcessAudioFileAsync({
+        inputPath: filePath,
+        outputPath: tmpOutPath,
+        targetExt: ext,
+        targetLufs,
+        normalize: true,
+      });
+
+      if (!outcome.normalized) {
+        return false;
+      }
+
+      if (!outcome.skippedReencode && fs.existsSync(tmpOutPath)) {
+        fs.renameSync(tmpOutPath, filePath);
+      }
+
+      const freshIdx = customSounds.findIndex((s) => s.id === soundId);
+      if (freshIdx !== -1) {
+        const freshSound = customSounds[freshIdx];
+        const freshDuration = (await probeAudioDurationSecondsAsync(filePath)) || freshSound.durationSeconds;
+        const freshSize = fs.existsSync(filePath) ? fs.statSync(filePath).size : freshSound.sizeBytes;
+        customSounds[freshIdx] = {
+          ...freshSound,
+          durationSeconds: freshDuration,
+          sizeBytes: freshSize,
+          isNormalized: true,
+          normalizedLufs: targetLufs,
+          originalLufs:
+            typeof freshSound.originalLufs === 'number' ? freshSound.originalLufs : outcome.originalLufs,
+          normalizedAt: new Date().toISOString(),
+        };
+        fs.writeFileSync(CUSTOM_SOUNDS_FILE, JSON.stringify(customSounds, null, 2));
+      }
+      return !outcome.skippedReencode;
+    } catch (err: any) {
+      console.warn(`[ZSMEBellController - AudioNorm] Błąd normalizacji ${sound.name}:`, err?.message || err);
+      return false;
+    } finally {
+      if (fs.existsSync(tmpOutPath)) {
+        try {
+          fs.unlinkSync(tmpOutPath);
+        } catch {}
+      }
+    }
+  })().finally(() => {
+    normalizationInFlight.delete(soundId);
+  });
+
+  normalizationInFlight.set(soundId, job);
+  return job;
+}
+
+async function ensurePresetSoundsNormalizedAsync(force: boolean = false): Promise<void> {
+  if (presetNormalizationPromise) {
+    return presetNormalizationPromise;
+  }
+
+  presetNormalizationPromise = (async () => {
+    const enabled = isAudioNormalizationEnabled();
+    const targetLufs = getAudioNormalizationTargetLufs();
+
+    let currentMarker: { targetLufs?: number } | null = null;
+    if (fs.existsSync(PRESETS_NORM_MARKER_FILE)) {
+      try {
+        currentMarker = JSON.parse(fs.readFileSync(PRESETS_NORM_MARKER_FILE, 'utf-8'));
+      } catch {}
+    }
+
+    if (!enabled) {
+      if (currentMarker) {
+        for (const preset of PRESET_SOUNDS) {
+          const wavPath = path.join(SOUNDS_DIR, `${preset.id}.wav`);
+          try {
+            fs.writeFileSync(wavPath, Buffer.from(getPresetWavBytes(preset.id)));
+          } catch {}
+        }
+        try {
+          fs.unlinkSync(PRESETS_NORM_MARKER_FILE);
+        } catch {}
+      }
+      return;
+    }
+
+    if (!hasFfmpegTools()) return;
+
+    const allPresetFilesExist = PRESET_SOUNDS.every((p) =>
+      fs.existsSync(path.join(SOUNDS_DIR, `${p.id}.wav`))
+    );
+    if (!force && currentMarker?.targetLufs === targetLufs && allPresetFilesExist) {
+      return;
+    }
+
+    for (const preset of PRESET_SOUNDS) {
+      const wavPath = path.join(SOUNDS_DIR, `${preset.id}.wav`);
+      const tmpSrc = path.join(SOUNDS_DIR, `.tmp_preset_src_${preset.id}.wav`);
+      const tmpOut = path.join(SOUNDS_DIR, `.tmp_preset_norm_${preset.id}.wav`);
+      try {
+        fs.writeFileSync(tmpSrc, Buffer.from(getPresetWavBytes(preset.id)));
+        const outcome = await normalizeAndProcessAudioFileAsync({
+          inputPath: tmpSrc,
+          outputPath: tmpOut,
+          targetExt: '.wav',
+          targetLufs,
+          normalize: true,
+        });
+        if (outcome.normalized && fs.existsSync(tmpOut)) {
+          fs.renameSync(tmpOut, wavPath);
+        } else if (!fs.existsSync(wavPath)) {
+          fs.renameSync(tmpSrc, wavPath);
+        }
+      } catch (err: any) {
+        console.warn(`[ZSMEBellController - AudioNorm] Błąd normalizacji presetu ${preset.id}:`, err?.message || err);
+      } finally {
+        for (const tmp of [tmpSrc, tmpOut]) {
+          if (fs.existsSync(tmp)) {
+            try {
+              fs.unlinkSync(tmp);
+            } catch {}
+          }
+        }
+      }
+    }
+
+    try {
+      fs.writeFileSync(
+        PRESETS_NORM_MARKER_FILE,
+        JSON.stringify({ targetLufs, updatedAt: new Date().toISOString() }, null, 2)
+      );
+    } catch {}
+  })().finally(() => {
+    presetNormalizationPromise = null;
+  });
+
+  return presetNormalizationPromise;
+}
+
+async function ensureSoundNormalizedBeforePlay(soundId: string): Promise<void> {
+  if (!isAudioNormalizationEnabled() || !hasFfmpegTools() || !soundId) return;
+  if (PRESET_SOUNDS.some((p) => p.id === soundId)) {
+    await ensurePresetSoundsNormalizedAsync(false);
+    return;
+  }
+  const custom = customSounds.find((s) => s.id === soundId);
+  if (custom) {
+    const targetLufs = getAudioNormalizationTargetLufs();
+    if (!custom.isNormalized || custom.normalizedLufs !== targetLufs) {
+      await normalizeInPlaceCustomSoundAsync(custom.id, false);
+    }
+  }
+}
+
+async function normalizeAllSoundsBatchAsync(force: boolean = false): Promise<{
+  total: number;
+  normalizedCount: number;
+  skippedCount: number;
+  failedCount: number;
+  targetLufs: number;
+}> {
+  if (batchNormalizationPromise) {
+    return batchNormalizationPromise;
+  }
+
+  batchNormalizationPromise = (async () => {
+    const targetLufs = getAudioNormalizationTargetLufs();
+    if (!hasFfmpegTools()) {
+      return {
+        total: PRESET_SOUNDS.length + customSounds.length,
+        normalizedCount: 0,
+        skippedCount: PRESET_SOUNDS.length + customSounds.length,
+        failedCount: 0,
+        targetLufs,
+      };
+    }
+
+    await ensurePresetSoundsNormalizedAsync(force);
+
+    let normalizedCount = 0;
+    let skippedCount = 0;
+    let failedCount = 0;
+    const ids = customSounds.map((s) => s.id);
+
+    for (const id of ids) {
+      const sound = customSounds.find((s) => s.id === id);
+      if (!sound) continue;
+      if (!force && sound.isNormalized && sound.normalizedLufs === targetLufs) {
+        skippedCount++;
+        continue;
+      }
+      const changed = await normalizeInPlaceCustomSoundAsync(id, force);
+      const updated = customSounds.find((s) => s.id === id);
+      if (updated?.isNormalized && updated.normalizedLufs === targetLufs) {
+        if (changed) normalizedCount++;
+        else skippedCount++;
+      } else {
+        failedCount++;
+      }
+    }
+
+    return {
+      total: PRESET_SOUNDS.length + ids.length,
+      normalizedCount,
+      skippedCount,
+      failedCount,
+      targetLufs,
+    };
+  })().finally(() => {
+    batchNormalizationPromise = null;
+  });
+
+  return batchNormalizationPromise;
+}
+
+async function runStartupAudioNormalization(): Promise<void> {
+  if (!hasFfmpegTools()) {
+    console.log('[ZSMEBellController - AudioNorm] Brak FFmpeg/FFprobe — normalizacja głośności pominięta.');
+    return;
+  }
+  try {
+    if (isAudioNormalizationEnabled()) {
+      const res = await normalizeAllSoundsBatchAsync(false);
+      if (res.normalizedCount > 0) {
+        console.log(
+          `[ZSMEBellController - AudioNorm] Wyrównano głośność ${res.normalizedCount} plików do ${res.targetLufs} LUFS.`
+        );
+      }
+    } else {
+      await ensurePresetSoundsNormalizedAsync(false);
+    }
+  } catch (err: any) {
+    console.warn('[ZSMEBellController - AudioNorm] Błąd normalizacji startowej:', err?.message || err);
+  }
 }
 
 function getBellRandomizerConfig(): BellRandomizerConfig {
@@ -4432,6 +5043,8 @@ const CONFIG_KEY_PERMISSIONS: Record<string, PermissionKey[]> = {
   audioEngine: ['volume_edit'],
   audioDevice: ['volume_edit'],
   soundFadeInMs: ['volume_edit'],
+  audioNormalizationEnabled: ['volume_edit', 'sounds_manage'],
+  audioNormalizationTargetLufs: ['volume_edit', 'sounds_manage'],
   muteUntil: ['manual_bell'],
   radioEnabled: ['radio_control'],
   radioStations: ['radio_control'],
@@ -4862,6 +5475,18 @@ app.post('/api/config', requireAuth, (req: AuthenticatedRequest, res: Response) 
       incoming.tvSlideshow = sanitizedShow.value;
     }
 
+    if ('audioNormalizationEnabled' in incoming && incoming.audioNormalizationEnabled !== undefined) {
+      incoming.audioNormalizationEnabled = Boolean(incoming.audioNormalizationEnabled);
+    }
+
+    if ('audioNormalizationTargetLufs' in incoming && incoming.audioNormalizationTargetLufs !== undefined) {
+      const rawLufs = Number(incoming.audioNormalizationTargetLufs);
+      if (!Number.isFinite(rawLufs)) {
+        return res.status(400).json({ success: false, error: 'Nieprawidłowy docelowy poziom głośności (LUFS).' });
+      }
+      incoming.audioNormalizationTargetLufs = Math.max(-24, Math.min(-8, Math.round(rawLufs)));
+    }
+
     const prevConfigSnapshot = { ...config };
     const changedKeys: string[] = [];
     for (const [key, nextVal] of Object.entries(incoming)) {
@@ -4875,6 +5500,13 @@ app.post('/api/config', requireAuth, (req: AuthenticatedRequest, res: Response) 
     // Allow immediate schedule re-evaluation if amplifier config/schedule changed
     amplifierLastAutoWindowKey = null;
     fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
+
+    if (
+      changedKeys.includes('audioNormalizationEnabled') ||
+      changedKeys.includes('audioNormalizationTargetLufs')
+    ) {
+      void runStartupAudioNormalization();
+    }
 
     const actorUsername = ctx.user?.username || 'Operator';
 
@@ -4916,6 +5548,8 @@ app.post('/api/config', requireAuth, (req: AuthenticatedRequest, res: Response) 
         audioEngine: 'Silnik audio Linux',
         audioDevice: 'Wyjście dźwiękowe',
         soundFadeInMs: 'Narastanie dźwięku',
+        audioNormalizationEnabled: 'Normalizacja głośności dzwonków',
+        audioNormalizationTargetLufs: 'Docelowy poziom LUFS',
         radioEnabled: 'Radio na przerwach',
         radioStations: 'Lista stacji radiowych',
         defaultRadioStationId: 'Domyślna stacja radiowa',
@@ -5078,7 +5712,7 @@ app.get('/api/alarm-panel/state', (req: Request, res: Response) => {
   });
 });
 
-app.post('/api/alarm-panel/trigger', (req: Request, res: Response) => {
+app.post('/api/alarm-panel/trigger', async (req: Request, res: Response) => {
   const caller = resolveAlarmPanelCaller(req, true);
   if (!caller.ok) {
     return res.status(caller.status).json({ success: false, error: caller.error });
@@ -5087,6 +5721,10 @@ app.post('/api/alarm-panel/trigger', (req: Request, res: Response) => {
   const validIds: AlarmButtonId[] = ['alarm_1', 'alarm_2', 'alarm_3', 'alarm_cancel'];
   if (!validIds.includes(rawBtnId as AlarmButtonId)) {
     return res.status(400).json({ success: false, error: 'Nieprawidłowy identyfikator przycisku alarmowego.' });
+  }
+  const alarmBtn = getAlarmSystemConfig().buttons.find((b) => b.id === rawBtnId);
+  if (alarmBtn?.enabled && alarmBtn.soundId) {
+    await ensureSoundNormalizedBeforePlay(alarmBtn.soundId).catch(() => {});
   }
   const sourceRaw = typeof req.body?.source === 'string' ? req.body.source.trim().slice(0, 60) : '';
   const sourceLabel = sourceRaw || caller.defaultSource;
@@ -5127,11 +5765,15 @@ app.post('/api/alarm-panel/cancel', (req: Request, res: Response) => {
   });
 });
 
-app.post('/api/alarms/trigger', requireAnyPermission(['manual_bell']), (req: Request, res: Response) => {
+app.post('/api/alarms/trigger', requireAnyPermission(['manual_bell']), async (req: Request, res: Response) => {
   const rawBtnId = typeof req.body?.buttonId === 'string' ? req.body.buttonId.trim() : '';
   const validIds: AlarmButtonId[] = ['alarm_1', 'alarm_2', 'alarm_3', 'alarm_cancel'];
   if (!validIds.includes(rawBtnId as AlarmButtonId)) {
     return res.status(400).json({ success: false, error: 'Nieprawidłowy identyfikator przycisku alarmowego.' });
+  }
+  const alarmBtn = getAlarmSystemConfig().buttons.find((b) => b.id === rawBtnId);
+  if (alarmBtn?.enabled && alarmBtn.soundId) {
+    await ensureSoundNormalizedBeforePlay(alarmBtn.soundId).catch(() => {});
   }
   const actor = getRequestActor(req, 'Operator');
   const result = triggerAlarmByButton(rawBtnId as AlarmButtonId, actor, 'Panel WWW');
@@ -5434,7 +6076,7 @@ app.patch('/api/sounds/:id/folder', requireAnyPermission(['sounds_manage']), (re
 const ALLOWED_UPLOAD_AUDIO_EXTS = new Set(['.mp3', '.wav', '.ogg', '.m4a', '.flac']);
 const MAX_UPLOAD_AUDIO_BYTES = 25 * 1024 * 1024;
 
-app.post('/api/sounds/upload', requireAnyPermission(['sounds_manage']), (req: Request, res: Response) => {
+app.post('/api/sounds/upload', requireAnyPermission(['sounds_manage']), async (req: Request, res: Response) => {
   let tmpInputPath: string | null = null;
   try {
     const {
@@ -5492,12 +6134,16 @@ app.post('/api/sounds/upload', requireAnyPermission(['sounds_manage']), (req: Re
     tmpInputPath = path.resolve(SOUNDS_DIR, `.tmp_upload_${id}${safeExt}`);
     fs.writeFileSync(tmpInputPath, buffer);
 
-    const probedInputDuration = probeAudioDurationSeconds(tmpInputPath);
+    const probedInputDuration = await probeAudioDurationSecondsAsync(tmpInputPath);
     const hasTrimStart = trimStartSeconds !== undefined && trimStartSeconds !== null;
     const hasTrimEnd = trimEndSeconds !== undefined && trimEndSeconds !== null;
     const wantsTrim = hasTrimStart || hasTrimEnd || Boolean(fadeOut);
 
+    let trimStartVal: number | undefined;
+    let trimEndVal: number | undefined;
+    let needsTrimReencode = false;
     let trimInfoText = '';
+
     if (wantsTrim) {
       const startSec = hasTrimStart ? Number(trimStartSeconds) : 0;
       const fallbackEnd = probedInputDuration > 0 ? probedInputDuration : 0;
@@ -5515,23 +6161,39 @@ app.post('/api/sounds/upload', requireAnyPermission(['sounds_manage']), (req: Re
       const clampedEnd =
         probedInputDuration > 0 ? Math.min(endSec, probedInputDuration + 0.05) : endSec;
 
-      const needsReencode =
+      needsTrimReencode =
         startSec > 0.05 ||
         (probedInputDuration > 0 && clampedEnd < probedInputDuration - 0.05) ||
         Boolean(fadeOut);
 
-      if (needsReencode) {
-        trimAudioFileWithFfmpeg(tmpInputPath, targetPath, safeExt, startSec, clampedEnd, Boolean(fadeOut));
+      if (needsTrimReencode) {
+        trimStartVal = startSec;
+        trimEndVal = clampedEnd;
         trimInfoText = ` | Przycięto: ${startSec.toFixed(2)}s–${clampedEnd.toFixed(2)}s${fadeOut ? ' (wyciszenie końca)' : ''}`;
-      } else {
-        fs.copyFileSync(tmpInputPath, targetPath);
       }
-    } else {
-      fs.copyFileSync(tmpInputPath, targetPath);
     }
 
-    const finalDuration = probeAudioDurationSeconds(targetPath) || 4.0;
+    const shouldNormalize = isAudioNormalizationEnabled();
+    const targetLufs = getAudioNormalizationTargetLufs();
+    const normOutcome = await normalizeAndProcessAudioFileAsync({
+      inputPath: tmpInputPath,
+      outputPath: targetPath,
+      targetExt: safeExt,
+      targetLufs,
+      normalize: shouldNormalize,
+      trimStartSec: needsTrimReencode ? trimStartVal : undefined,
+      trimEndSec: needsTrimReencode ? trimEndVal : undefined,
+      fadeOut: needsTrimReencode ? Boolean(fadeOut) : false,
+    });
+
+    const finalDuration = (await probeAudioDurationSecondsAsync(targetPath)) || 4.0;
     const finalSizeBytes = fs.existsSync(targetPath) ? fs.statSync(targetPath).size : buffer.length;
+
+    const normInfoText = normOutcome.normalized
+      ? ` | Głośność: ${
+          typeof normOutcome.originalLufs === 'number' ? `${normOutcome.originalLufs.toFixed(1)} → ` : ''
+        }${normOutcome.normalizedLufs ?? targetLufs} LUFS`
+      : '';
 
     const newSound: SoundTrack = {
       id,
@@ -5540,12 +6202,25 @@ app.post('/api/sounds/upload', requireAnyPermission(['sounds_manage']), (req: Re
       description: cleanDesc,
       musicalKey: cleanMusicalKey,
       durationSeconds: finalDuration,
-      tags: ['własny', 'plik szkolny', ...(trimInfoText ? ['przycięty'] : [])],
+      tags: [
+        'własny',
+        'plik szkolny',
+        ...(trimInfoText ? ['przycięty'] : []),
+        ...(normOutcome.normalized ? [`${targetLufs} LUFS`] : []),
+      ],
       filename: targetFileName,
       fileUrl: `/sounds/${targetFileName}`,
       isCustom: true,
       sizeBytes: finalSizeBytes,
       folderId: resolvedFolderId,
+      isNormalized: normOutcome.normalized,
+      ...(normOutcome.normalized
+        ? {
+            normalizedLufs: normOutcome.normalizedLufs ?? targetLufs,
+            originalLufs: normOutcome.originalLufs,
+            normalizedAt: new Date().toISOString(),
+          }
+        : {}),
     };
 
     customSounds.push(newSound);
@@ -5557,7 +6232,7 @@ app.post('/api/sounds/upload', requireAnyPermission(['sounds_manage']), (req: Re
       title: `Dodano plik dźwiękowy: ${cleanName}`,
       soundName: filename ? path.basename(filename) : targetFileName,
       status: 'simulated',
-      details: `Zapisano jako: ${targetFileName} (${Math.max(1, Math.round(finalSizeBytes / 1024))} KB, ${finalDuration.toFixed(1)}s) · Katalog: ${findBellFolderNameById(resolvedFolderId)}${trimInfoText}`,
+      details: `Zapisano jako: ${targetFileName} (${Math.max(1, Math.round(finalSizeBytes / 1024))} KB, ${finalDuration.toFixed(1)}s) · Katalog: ${findBellFolderNameById(resolvedFolderId)}${trimInfoText}${normInfoText}`,
       username: getRequestActor(req),
     });
 
@@ -5572,6 +6247,79 @@ app.post('/api/sounds/upload', requireAnyPermission(['sounds_manage']), (req: Re
     }
   }
 });
+
+// 6a. Batch / single loudness normalization endpoints (Protected)
+app.post(
+  '/api/sounds/normalize-all',
+  requireAnyPermission(['sounds_manage', 'volume_edit']),
+  async (req: Request, res: Response) => {
+    try {
+      if (!hasFfmpegTools()) {
+        return res.status(503).json({
+          success: false,
+          error: 'Brak narzędzi ffmpeg/ffprobe w systemie — zainstaluj pakiet ffmpeg.',
+        });
+      }
+      const force = Boolean(req.body?.force);
+      const summary = await normalizeAllSoundsBatchAsync(force);
+      if (summary.normalizedCount > 0) {
+        appendHistoryEvent({
+          idPrefix: 'norm_all',
+          bellType: 'settings_change',
+          title: `Wyrównano głośność ${summary.normalizedCount} dzwonków do ${summary.targetLufs} LUFS`,
+          soundName: `${summary.total} plików w bazie`,
+          status: 'simulated',
+          details: `Znormalizowano: ${summary.normalizedCount}, już zgodne: ${summary.skippedCount}, błędy: ${summary.failedCount}`,
+          username: getRequestActor(req),
+        });
+      }
+      res.json({
+        success: true,
+        ...summary,
+        custom: customSounds,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Nie udało się znormalizować dźwięków.',
+      });
+    }
+  }
+);
+
+app.post(
+  '/api/sounds/:id/normalize',
+  requireAnyPermission(['sounds_manage', 'volume_edit']),
+  async (req: Request, res: Response) => {
+    try {
+      if (!hasFfmpegTools()) {
+        return res.status(503).json({
+          success: false,
+          error: 'Brak narzędzi ffmpeg/ffprobe w systemie.',
+        });
+      }
+      const { id } = req.params;
+      if (PRESET_SOUNDS.some((p) => p.id === id)) {
+        await ensurePresetSoundsNormalizedAsync(true);
+        return res.json({ success: true, normalized: true, targetLufs: getAudioNormalizationTargetLufs() });
+      }
+      const custom = customSounds.find((s) => s.id === id);
+      if (!custom) {
+        return res.status(404).json({ success: false, error: 'Nie znaleziono dźwięku.' });
+      }
+      const changed = await normalizeInPlaceCustomSoundAsync(id, true);
+      const updated = customSounds.find((s) => s.id === id);
+      res.json({
+        success: true,
+        changed,
+        sound: updated,
+        targetLufs: getAudioNormalizationTargetLufs(),
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Błąd normalizacji dźwięku.' });
+    }
+  }
+);
 
 // 7. Delete custom sound (Protected)
 app.delete('/api/sounds/:id', requireAnyPermission(['sounds_manage']), (req: Request, res: Response) => {
@@ -6165,8 +6913,42 @@ async function downloadSingleRemoteBell(
     throw new Error('Nieprawidłowa docelowa ścieżka pliku.');
   }
 
-  fs.writeFileSync(targetPath, buf);
-  const probedDuration = probeAudioDurationSeconds(targetPath) || 4.0;
+  const tmpDlPath = path.resolve(
+    SOUNDS_DIR,
+    `.tmp_remote_${crypto.randomBytes(4).toString('hex')}${ext}`
+  );
+  const shouldNormalize = isAudioNormalizationEnabled();
+  const targetLufs = getAudioNormalizationTargetLufs();
+  let normOutcome: {
+    normalized: boolean;
+    skippedReencode: boolean;
+    originalLufs?: number;
+    normalizedLufs?: number;
+  } = { normalized: false, skippedReencode: true };
+
+  try {
+    fs.writeFileSync(tmpDlPath, buf);
+    if (shouldNormalize && hasFfmpegTools()) {
+      normOutcome = await normalizeAndProcessAudioFileAsync({
+        inputPath: tmpDlPath,
+        outputPath: targetPath,
+        targetExt: ext,
+        targetLufs,
+        normalize: true,
+      });
+    } else {
+      fs.copyFileSync(tmpDlPath, targetPath);
+    }
+  } finally {
+    if (fs.existsSync(tmpDlPath)) {
+      try {
+        fs.unlinkSync(tmpDlPath);
+      } catch {}
+    }
+  }
+
+  const finalSizeBytes = fs.existsSync(targetPath) ? fs.statSync(targetPath).size : buf.length;
+  const probedDuration = (await probeAudioDurationSecondsAsync(targetPath)) || 4.0;
   const validFolderId = resolveValidBellFolderId(folderId);
 
   const existingIdx = customSounds.findIndex(
@@ -6185,8 +6967,16 @@ async function downloadSingleRemoteBell(
       remoteUrl: safeUrlObj.toString(),
       remoteFilename: rawName,
       syncedFromRemote: true,
-      sizeBytes: buf.length,
+      sizeBytes: finalSizeBytes,
       durationSeconds: probedDuration,
+      isNormalized: normOutcome.normalized,
+      ...(normOutcome.normalized
+        ? {
+            normalizedLufs: normOutcome.normalizedLufs ?? targetLufs,
+            originalLufs: normOutcome.originalLufs,
+            normalizedAt: new Date().toISOString(),
+          }
+        : {}),
       ...(folderId !== undefined ? { folderId: validFolderId } : {}),
     };
     customSounds[existingIdx] = updatedSound;
@@ -6202,15 +6992,27 @@ async function downloadSingleRemoteBell(
     description: `Pobrany z katalogu WWW (${safeUrlObj.hostname})`,
     musicalKey: `Katalog WWW (${ext.slice(1).toUpperCase()})`,
     durationSeconds: probedDuration,
-    tags: ['katalog WWW', ext.slice(1).toUpperCase()],
+    tags: [
+      'katalog WWW',
+      ext.slice(1).toUpperCase(),
+      ...(normOutcome.normalized ? [`${targetLufs} LUFS`] : []),
+    ],
     filename: targetFileName,
     fileUrl: `/sounds/${targetFileName}`,
     isCustom: true,
     syncedFromRemote: true,
     remoteUrl: safeUrlObj.toString(),
     remoteFilename: rawName,
-    sizeBytes: buf.length,
+    sizeBytes: finalSizeBytes,
     folderId: validFolderId,
+    isNormalized: normOutcome.normalized,
+    ...(normOutcome.normalized
+      ? {
+          normalizedLufs: normOutcome.normalizedLufs ?? targetLufs,
+          originalLufs: normOutcome.originalLufs,
+          normalizedAt: new Date().toISOString(),
+        }
+      : {}),
   };
   customSounds.push(newSound);
   fs.writeFileSync(CUSTOM_SOUNDS_FILE, JSON.stringify(customSounds, null, 2));
@@ -7026,7 +7828,7 @@ set -e
 
 echo "=== [1/5] Aktualizacja repozytoriow Debian 13 i instalacja zaleznosci ==="
 apt-get update
-apt-get install -y curl wget git alsa-utils mpv pulseaudio libasound2-dev
+apt-get install -y curl wget git alsa-utils mpv pulseaudio ffmpeg libasound2-dev
 
 echo "=== [2/5] Instalacja srodowiska Node.js LTS (22+) ==="
 if ! command -v node >/dev/null 2>&1; then
@@ -9324,6 +10126,7 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`[ZSMEBellController] Serwer WWW i dzwonków aktywny na http://0.0.0.0:${PORT}`);
+    void runStartupAudioNormalization();
   });
 }
 

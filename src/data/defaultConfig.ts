@@ -513,6 +513,8 @@ export const INITIAL_CONFIG: AppConfig = {
   audioDevice: 'default',
   muteUntil: null,
   soundFadeInMs: 250,
+  audioNormalizationEnabled: true,
+  audioNormalizationTargetLufs: -14,
   playWarningOnBreakEnd: true,
   radioEnabled: true,
   radioStations: DEFAULT_RADIO_STATIONS,

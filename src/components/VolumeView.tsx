@@ -179,6 +179,14 @@ export const VolumeView: React.FC<VolumeViewProps> = ({
   const [warningBellEnabled, setWarningBellEnabled] = useState(config.warningBellEnabled);
   const [defaultWarningMinutes, setDefaultWarningMinutes] = useState(config.defaultWarningMinutes);
   const [soundFadeInMs, setSoundFadeInMs] = useState(config.soundFadeInMs || 250);
+  const [audioNormalizationEnabled, setAudioNormalizationEnabled] = useState<boolean>(
+    config.audioNormalizationEnabled !== false
+  );
+  const [audioNormalizationTargetLufs, setAudioNormalizationTargetLufs] = useState<number>(
+    config.audioNormalizationTargetLufs ?? -14
+  );
+  const [isNormalizingAll, setIsNormalizingAll] = useState(false);
+  const [normalizeAllMsg, setNormalizeAllMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [audioEngine, setAudioEngine] = useState(config.audioEngine || 'auto');
   const [audioDevice, setAudioDevice] = useState(config.audioDevice || 'default');
   const [amplifierControlEnabled, setAmplifierControlEnabled] = useState(
@@ -259,6 +267,11 @@ export const VolumeView: React.FC<VolumeViewProps> = ({
       setWeatherQuery(config.tvDisplay.weatherCity);
     }
   }, [config.tvDisplay, config.tvSlideshow?.showClockBarOnSlides]);
+
+  useEffect(() => {
+    setAudioNormalizationEnabled(config.audioNormalizationEnabled !== false);
+    setAudioNormalizationTargetLufs(config.audioNormalizationTargetLufs ?? -14);
+  }, [config.audioNormalizationEnabled, config.audioNormalizationTargetLufs]);
 
   const fetchWeatherPreview = useCallback(async (city: string, lat: number, lon: number) => {
     try {
@@ -389,6 +402,34 @@ export const VolumeView: React.FC<VolumeViewProps> = ({
     }
   };
 
+  const handleNormalizeAllSounds = async () => {
+    if (isNormalizingAll) return;
+    setIsNormalizingAll(true);
+    setNormalizeAllMsg(null);
+    try {
+      const res = await apiFetch('/api/sounds/normalize-all', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: true }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        throw new Error(data?.error || 'Nie udało się wyrównać głośności plików.');
+      }
+      setNormalizeAllMsg({
+        type: 'success',
+        text: `Wyrównano głośność ${data.normalizedCount} plików do ${data.targetLufs} LUFS (już zgodne: ${data.skippedCount}).`,
+      });
+    } catch (err: unknown) {
+      setNormalizeAllMsg({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Błąd normalizacji audio.',
+      });
+    } finally {
+      setIsNormalizingAll(false);
+    }
+  };
+
   const handleSave = async () => {
     try {
       setIsSaving(true);
@@ -414,6 +455,8 @@ export const VolumeView: React.FC<VolumeViewProps> = ({
         warningBellEnabled,
         defaultWarningMinutes,
         soundFadeInMs,
+        audioNormalizationEnabled,
+        audioNormalizationTargetLufs,
         audioEngine: audioEngine as any,
         audioDevice,
         amplifierControlEnabled,
@@ -534,6 +577,69 @@ export const VolumeView: React.FC<VolumeViewProps> = ({
               <option value={500}>500 ms (Bardzo płynny, aksamitny wstęp)</option>
               <option value={800}>800 ms (Dla szkół specjalnych i przedszkoli)</option>
             </select>
+          </div>
+
+          {/* Loudness Normalization (EBU R128) */}
+          <div className="pt-2 border-t border-slate-700/60 space-y-2.5">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <span className="font-semibold text-xs text-slate-200 block">
+                  Normalizacja Głośności Melodii (EBU R128)
+                </span>
+                <span className="text-[11px] text-slate-400">
+                  Automatycznie wyrównuje poziom głośności przy wgrywaniu, pobieraniu z WWW i przed pierwszym odtworzeniem
+                </span>
+              </div>
+              <input
+                type="checkbox"
+                checked={audioNormalizationEnabled}
+                onChange={(e) => setAudioNormalizationEnabled(e.target.checked)}
+                className="w-4 h-4 mt-0.5 rounded bg-slate-900 border-slate-700 text-amber-500 focus:ring-0 cursor-pointer shrink-0"
+              />
+            </div>
+
+            {audioNormalizationEnabled && (
+              <div className="space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-300 text-[11px]">Docelowa głośność odniesienia:</span>
+                  <select
+                    value={audioNormalizationTargetLufs}
+                    onChange={(e) => setAudioNormalizationTargetLufs(Number(e.target.value))}
+                    className="bg-slate-900 border border-slate-700 rounded px-2.5 py-1 text-xs text-amber-300 font-mono"
+                  >
+                    <option value={-16}>-16 LUFS (Łagodniej, szeroka dynamika)</option>
+                    <option value={-14}>-14 LUFS (Zalecany standard)</option>
+                    <option value={-12}>-12 LUFS (Głośniej, bardziej wyrównane)</option>
+                  </select>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={isNormalizingAll}
+                  onClick={handleNormalizeAllSounds}
+                  className="w-full py-1.5 px-3 rounded-lg bg-slate-900 hover:bg-slate-700 border border-slate-600/80 text-emerald-300 text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50 flex items-center justify-center gap-1.5"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isNormalizingAll ? 'animate-spin' : ''}`} />
+                  <span>
+                    {isNormalizingAll
+                      ? 'Wyrównywanie głośności wszystkich plików...'
+                      : 'Wyrównaj głośność wszystkich dzwonków teraz'}
+                  </span>
+                </button>
+
+                {normalizeAllMsg && (
+                  <div
+                    className={`p-2 rounded border text-[11px] font-mono ${
+                      normalizeAllMsg.type === 'error'
+                        ? 'bg-rose-950/50 border-rose-800 text-rose-200'
+                        : 'bg-emerald-950/40 border-emerald-800 text-emerald-300'
+                    }`}
+                  >
+                    {normalizeAllMsg.text}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Warning pre-bell switch */}
