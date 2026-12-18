@@ -43,6 +43,8 @@ import {
   RadioStation,
   RemoteBellFile,
   RemoteBellScanResult,
+  RpiDisplayTarget,
+  RpiRenderBackend,
   SoundTrack,
   SystemMetricsPoint,
   SystemMetricsResponse,
@@ -296,6 +298,19 @@ function normalizeAlarmConfigOnBoot(raw: unknown): { value: AlarmSystemConfig; c
     };
   });
 
+  const validDisplayTargets: RpiDisplayTarget[] = ['auto', 'gpio_fb1', 'hdmi_fb0'];
+  const rpiDisplayTarget: RpiDisplayTarget = validDisplayTargets.includes(
+    src.rpiDisplayTarget as RpiDisplayTarget
+  )
+    ? (src.rpiDisplayTarget as RpiDisplayTarget)
+    : 'auto';
+  const validRenderBackends: RpiRenderBackend[] = ['x11', 'fbdev'];
+  const rpiRenderBackend: RpiRenderBackend = validRenderBackends.includes(
+    src.rpiRenderBackend as RpiRenderBackend
+  )
+    ? (src.rpiRenderBackend as RpiRenderBackend)
+    : 'x11';
+
   return {
     changed,
     value: {
@@ -306,6 +321,8 @@ function normalizeAlarmConfigOnBoot(raw: unknown): { value: AlarmSystemConfig; c
       showBannerOnTv: typeof src.showBannerOnTv === 'boolean' ? src.showBannerOnTv : true,
       pauseSchoolBellsDuringAlarm:
         typeof src.pauseSchoolBellsDuringAlarm === 'boolean' ? src.pauseSchoolBellsDuringAlarm : true,
+      rpiDisplayTarget,
+      rpiRenderBackend,
     },
   };
 }

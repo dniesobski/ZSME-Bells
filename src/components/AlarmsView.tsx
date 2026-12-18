@@ -25,6 +25,8 @@ import {
   AlarmButtonId,
   AlarmSystemConfig,
   AppConfig,
+  RpiDisplayTarget,
+  RpiRenderBackend,
   SoundTrack,
   SystemStatus,
 } from '../types/bell';
@@ -97,6 +99,8 @@ function normalizeClientAlarmConfig(raw?: AlarmSystemConfig): AlarmSystemConfig 
     showBannerOnTv: typeof src.showBannerOnTv === 'boolean' ? src.showBannerOnTv : true,
     pauseSchoolBellsDuringAlarm:
       typeof src.pauseSchoolBellsDuringAlarm === 'boolean' ? src.pauseSchoolBellsDuringAlarm : true,
+    rpiDisplayTarget: src.rpiDisplayTarget || 'auto',
+    rpiRenderBackend: src.rpiRenderBackend || 'x11',
     buttons,
   };
 }
@@ -146,33 +150,44 @@ export const AlarmsView: React.FC<AlarmsViewProps> = ({
     draft.rpiApiKey || ''
   )}`;
 
+  const scriptOptions = useMemo(
+    () => ({
+      displayTarget: draft.rpiDisplayTarget || 'auto',
+      renderBackend: draft.rpiRenderBackend || 'x11',
+    }),
+    [draft.rpiDisplayTarget, draft.rpiRenderBackend]
+  );
+
   const pythonScriptContent = useMemo(
-    () => buildRpiPythonApp(effectiveControllerUrl, draft.rpiApiKey),
-    [effectiveControllerUrl, draft.rpiApiKey]
+    () => buildRpiPythonApp(effectiveControllerUrl, draft.rpiApiKey, scriptOptions),
+    [effectiveControllerUrl, draft.rpiApiKey, scriptOptions]
   );
 
   const installScriptContent = useMemo(
-    () => buildRpiInstallScript(effectiveControllerUrl, draft.rpiApiKey),
-    [effectiveControllerUrl, draft.rpiApiKey]
+    () => buildRpiInstallScript(effectiveControllerUrl, draft.rpiApiKey, scriptOptions),
+    [effectiveControllerUrl, draft.rpiApiKey, scriptOptions]
   );
 
   const terminalQuickCommands = useMemo(() => {
-    return `# 1. Na Raspberry Pi 2 (Debian Terminal lub RPi OS) utwórz i uruchom instalator:
+    return `# 1. Na Raspberry Pi 2 (Debian Terminal lub RPi OS) utwórz i uruchom instalator (obsługuje GPIO /dev/fb1 i HDMI /dev/fb0):
 cat <<'INSTEOF' > install_rpi_alarm.sh
 ${installScriptContent}
 INSTEOF
 sudo bash install_rpi_alarm.sh
 
-# 2. Jeśli RPi 2 działa w trybie czystego terminala (bez pulpitu), włącz autostart ekranu dotykowego:
-sudo systemctl enable --now zsme-alarm-kiosk.service`;
+# 2. Włącz i uruchom usługę ekranu dotykowego:
+sudo systemctl enable --now zsme-alarm-kiosk.service
+
+# 3. (Opcjonalnie) Diagnostyka wykrytego ekranu GPIO / dotyku:
+sudo zsme-alarm-diagnose`;
   }, [installScriptContent]);
 
   const chromiumKioskCommands = useMemo(() => {
     return `# Instalacja przeglądarki Chromium Kiosk na Raspberry Pi 2 (Debian / RPi OS)
-sudo apt-get update && sudo apt-get install -y chromium unclutter xdotool
+sudo apt-get update && sudo apt-get install -y chromium unclutter xdotool xserver-xorg-video-fbdev
 
-# Uruchomienie pełnoekranowe panelu 4 klawiszy alarmowych:
-DISPLAY=:0 chromium --kiosk --noerrdialogs --disable-infobars --no-first-run "${kioskFullUrl}"`;
+# Jeśli masz ekran GPIO (/dev/fb1), uruchom Xorg na właściwym buforze ramki:
+FRAMEBUFFER=/dev/fb1 DISPLAY=:0 chromium --kiosk --noerrdialogs --disable-infobars --no-first-run "${kioskFullUrl}"`;
   }, [kioskFullUrl]);
 
   const showTempAction = (text: string, type: 'success' | 'error' = 'success') => {
@@ -863,10 +878,58 @@ DISPLAY=:0 chromium --kiosk --noerrdialogs --disable-infobars --no-first-run "${
         </div>
 
         {rpiModeTab === 'python' ? (
-          <div className="space-y-3 text-xs">
+          <div className="space-y-4 text-xs">
+            {/* GPIO vs HDMI Display Target & Backend Selector */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 bg-slate-900/75 border border-slate-700/70 rounded-xl p-4">
+              <div>
+                <label className="block font-semibold text-slate-200 mb-1.5">
+                  Typ wyświetlacza w Raspberry Pi 2 (GPIO vs port dedykowany)
+                </label>
+                <select
+                  value={draft.rpiDisplayTarget || 'auto'}
+                  onChange={(e) =>
+                    setDraft((prev) => ({
+                      ...prev,
+                      rpiDisplayTarget: e.target.value as RpiDisplayTarget,
+                    }))
+                  }
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-slate-200 focus:outline-none focus:border-amber-400"
+                >
+                  <option value="auto">Automatycznie (/dev/fb1 dla GPIO lub /dev/fb0 dla HDMI/DSI)</option>
+                  <option value="gpio_fb1">Ekran GPIO / SPI TFT (/dev/fb1 — np. 3.5&quot; / 2.8&quot; XPT2046)</option>
+                  <option value="hdmi_fb0">Port dedykowany HDMI / DSI (/dev/fb0)</option>
+                </select>
+                <p className="text-[11px] text-slate-400 mt-1.5">
+                  Ekrany podłączone do pinów GPIO tworzą osobny bufor <code className="text-amber-300">/dev/fb1</code>. Wybór opcji GPIO automatycznie przekieruje obraz na <code className="text-amber-300">/dev/fb1</code>.
+                </p>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-200 mb-1.5">
+                  Silnik wyświetlania na Debian Terminal
+                </label>
+                <select
+                  value={draft.rpiRenderBackend || 'x11'}
+                  onChange={(e) =>
+                    setDraft((prev) => ({
+                      ...prev,
+                      rpiRenderBackend: e.target.value as RpiRenderBackend,
+                    }))
+                  }
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-slate-200 focus:outline-none focus:border-amber-400"
+                >
+                  <option value="x11">X11 Kiosk (Openbox + Tkinter — obsługuje kalibrację dotyku X11)</option>
+                  <option value="fbdev">Bezpośredni Framebuffer (bez X11 — bezpośrednio na /dev/fb1 lub /dev/fb0)</option>
+                </select>
+                <p className="text-[11px] text-slate-400 mt-1.5">
+                  Jeśli mimo konfiguracji X11 ekran GPIO nie wyświetla okna, przełącz na <strong>Bezpośredni Framebuffer</strong> (pisze piksele wprost do <code className="text-amber-300">/dev/fb1</code> bez serwera X11).
+                </p>
+              </div>
+            </div>
+
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="text-slate-300">
-                Lekka natywna aplikacja <code className="text-amber-300">Python 3 + Tkinter</code> (działa błyskawicznie na Raspberry Pi 2 i 1 GB RAM, obsługuje Debian Terminal + X11 Openbox Kiosk oraz pełny pulpit).
+                Lekka natywna aplikacja <code className="text-amber-300">Python 3</code> — automatycznie skaluje układ 4 przycisków pod małe ekrany GPIO (<code className="text-slate-200">320x240</code>, <code className="text-slate-200">480x320</code>) oraz HDMI (<code className="text-slate-200">800x480+</code>).
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <button
@@ -899,6 +962,24 @@ DISPLAY=:0 chromium --kiosk --noerrdialogs --disable-infobars --no-first-run "${
             <pre className="bg-slate-950 border border-slate-800 rounded-xl p-4 text-[11px] font-mono text-emerald-300 overflow-x-auto max-h-80 leading-relaxed">
               {terminalQuickCommands}
             </pre>
+
+            {/* GPIO Display Diagnostics Box */}
+            <div className="bg-amber-950/25 border border-amber-700/50 rounded-xl p-4 space-y-2 text-[11px] text-amber-100/90">
+              <div className="font-bold text-amber-300 text-xs">
+                Ekran podłączony przez GPIO był czarny/biały lub pokazywał tylko terminal?
+              </div>
+              <ul className="list-disc pl-4 space-y-1 text-slate-300">
+                <li>
+                  <strong>Przekierowanie na /dev/fb1 + uprawnienia systemd:</strong> Zaktualizowany instalator automatycznie konfiguruje <code className="text-amber-300">/etc/X11/xorg.conf.d/99-zsme-fbdev.conf</code> na <code className="text-amber-300">/dev/fb1</code>, instaluje <code className="text-amber-300">xserver-xorg-video-fbdev</code> oraz ustawia <code className="text-amber-300">Xwrapper.config</code> (<code className="text-slate-200">needs_root_rights=yes</code>), aby usługa systemd mogła uruchomić ekran bez zalogowanego pulpitu.
+                </li>
+                <li>
+                  <strong>Sprawdź czy jądro widzi ekran GPIO:</strong> Wykonaj na RPi 2 komendę <code className="text-emerald-300">ls -l /dev/fb*</code> oraz <code className="text-emerald-300">sudo zsme-alarm-diagnose</code>. Jeśli na liście nie ma <code className="text-amber-300">/dev/fb1</code>, włącz SPI i nakładkę ekranu w <code className="text-slate-200">/boot/firmware/config.txt</code> (lub <code className="text-slate-200">/boot/config.txt</code>), np. <code className="text-slate-200">dtparam=spi=on</code> i odpowiedni <code className="text-slate-200">dtoverlay=</code> (lub sterownik <code className="text-slate-200">LCD-show</code> dla Twojego modelu ekranu), a następnie uruchom ponownie RPi.
+                </li>
+                <li>
+                  <strong>Tryb awaryjny bez X11:</strong> Jeśli używasz bardzo okrojonego Debiana, wybierz wyżej silnik <strong>Bezpośredni Framebuffer</strong> (lub uruchom ręcznie <code className="text-emerald-300">sudo python3 /opt/zsme-alarm-panel/rpi_alarm_panel.py --fbdev /dev/fb1</code>).
+                </li>
+              </ul>
+            </div>
           </div>
         ) : (
           <div className="space-y-3 text-xs">

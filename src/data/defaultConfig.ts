@@ -14,6 +14,8 @@ export const DEFAULT_ALARM_CONFIG: AlarmSystemConfig = {
   controllerHostUrl: '',
   showBannerOnTv: true,
   pauseSchoolBellsDuringAlarm: true,
+  rpiDisplayTarget: 'auto',
+  rpiRenderBackend: 'x11',
   buttons: [
     {
       id: 'alarm_1',
