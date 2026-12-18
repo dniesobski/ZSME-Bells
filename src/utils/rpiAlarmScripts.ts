@@ -675,6 +675,10 @@ class DirectFramebufferApp:
         self.lock = threading.Lock()
         self.btn_rects = {}
 
+        fb_wait_deadline = time.time() + 15.0
+        while not os.path.exists(self.fb_device) and time.time() < fb_wait_deadline:
+            print(f"[RPi Alarm FBDEV] Oczekiwanie na {self.fb_device}...", flush=True)
+            time.sleep(0.5)
         self.fb_fd = os.open(self.fb_device, os.O_RDWR)
         vbuf = bytearray(160)
         fcntl.ioctl(self.fb_fd, self.FBIOGET_VSCREENINFO, vbuf)
@@ -1317,20 +1321,25 @@ PYCHK
 fi
 
 if [ -z "$OVERLAY_LINE" ]; then
-  if [ -f "$OVERLAYS_DIR/waveshare35a.dtbo" ]; then
-    OVERLAY_NAME="waveshare35a"
-    OVERLAY_LINE="dtoverlay=waveshare35a:rotate=$ROTATE"
-    echo "Uzywam lokalnej nakladki: waveshare35a.dtbo"
-  elif [ -f "$OVERLAYS_DIR/piscreen.dtbo" ]; then
-    OVERLAY_NAME="piscreen"
-    OVERLAY_LINE="dtoverlay=piscreen,speed=16000000,rotate=$ROTATE"
-    echo "Uzywam wbudowanej nakladki jadra: piscreen.dtbo (ILI9486 + ADS7846)"
-  else
-    OVERLAY_NAME="tft35a"
-    OVERLAY_LINE="dtoverlay=tft35a:rotate=$ROTATE"
-    echo "UWAGA: Nie znaleziono pliku tft35a.dtbo, waveshare35a.dtbo ani piscreen.dtbo w $OVERLAYS_DIR."
-    echo "       Skopiuj recznie plik tft35a.dtbo do $OVERLAYS_DIR/ i uruchom: sudo reboot"
-  fi
+  for ov in waveshare35a waveshare35b-v2 waveshare35b mhs35 piscreen; do
+    if [ -f "$OVERLAYS_DIR/$ov.dtbo" ]; then
+      OVERLAY_NAME="$ov"
+      if [ "$ov" = "piscreen" ]; then
+        OVERLAY_LINE="dtoverlay=piscreen,speed=16000000,rotate=$ROTATE"
+      else
+        OVERLAY_LINE="dtoverlay=$ov:rotate=$ROTATE"
+      fi
+      echo "Uzywam lokalnej nakladki: $ov.dtbo"
+      break
+    fi
+  done
+fi
+
+if [ -z "$OVERLAY_LINE" ]; then
+  OVERLAY_NAME="tft35a"
+  OVERLAY_LINE="dtoverlay=tft35a:rotate=$ROTATE"
+  echo "UWAGA: Nie znaleziono pliku tft35a.dtbo ani zgodnej nakladki w $OVERLAYS_DIR."
+  echo "       Skopiuj recznie plik tft35a.dtbo do $OVERLAYS_DIR/ przed restartem."
 fi
 
 # Atomowa, idempotentna aktualizacja config.txt i cmdline.txt
@@ -1363,12 +1372,12 @@ for line in raw_lines:
         continue
     if skip:
         continue
-    # Wyłącz konflikujace KMS/FKMS i reczne duplikaty tft35a/waveshare35a/piscreen
+    # Wylacz konflikujace KMS/FKMS i reczne duplikaty nakladek 3.5" SPI TFT
     if re.match(r"^dtoverlay\\s*=\\s*vc4-(f)?kms-v3d", s):
         out.append("# zsme-lcd35-disabled: " + line)
     elif re.match(r"^max_framebuffers\\s*=", s):
         out.append("# zsme-lcd35-disabled: " + line)
-    elif re.match(r"^dtoverlay\\s*=\\s*(tft35a|waveshare35a|piscreen)\\b", s):
+    elif re.match(r"^dtoverlay\\s*=\\s*(tft35a|waveshare35a|waveshare35b|waveshare35b-v2|mhs35|piscreen)\\b", s):
         continue
     elif re.match(r"^#?\\s*dtparam\\s*=\\s*spi\\s*=", s):
         continue
@@ -1490,9 +1499,9 @@ XORGEOF
 
 if [ "$MODE" = "install" ] && [ -z "\${ZSME_SKIP_LCD35_APT:-}" ]; then
   if command -v apt-get >/dev/null 2>&1; then
-    if ! dpkg -s xserver-xorg-video-fbdev >/dev/null 2>&1 || ! dpkg -s xserver-xorg-input-evdev >/dev/null 2>&1; then
-      echo "Instalacja pakietow X11 fbdev/evdev dla LCD35-show..."
-      apt-get update && apt-get install -y --no-install-recommends xserver-xorg-video-fbdev xserver-xorg-input-evdev || true
+    if ! dpkg -s xserver-xorg-video-fbdev >/dev/null 2>&1 || ! dpkg -s xserver-xorg-input-evdev >/dev/null 2>&1 || ! dpkg -s xserver-xorg-legacy >/dev/null 2>&1; then
+      echo "Instalacja pakietow X11 fbdev/evdev/legacy dla LCD35-show..."
+      apt-get update && apt-get install -y --no-install-recommends xserver-xorg-video-fbdev xserver-xorg-input-evdev xserver-xorg-legacy || true
     fi
   fi
 fi
@@ -1503,6 +1512,11 @@ if [ "$0" != "/usr/local/bin/zsme-lcd35-show" ] && [ -f "$0" ]; then
   chmod +x /usr/local/bin/zsme-lcd35-show || true
 fi
 
+REBOOT_REQ="0"
+if [ "$PREV_CFG_HASH" != "$NEW_CFG_HASH" ] || [ "$PREV_CMD_HASH" != "$NEW_CMD_HASH" ]; then
+  REBOOT_REQ="1"
+fi
+
 echo ""
 echo "Zakonczono konfiguracje sterownika LCD35-show!"
 echo " - Nakladka: $OVERLAY_LINE"
@@ -1511,13 +1525,27 @@ echo " - Framebuffer X11: /dev/fb1 ($FBDEV_CONF)"
 echo " - Zmiana obrotu w przyszlosci: sudo zsme-lcd35-show 0|90|180|270"
 echo " - Powrot na HDMI:               sudo zsme-lcd35-show hdmi"
 
-if [ "$PREV_CFG_HASH" != "$NEW_CFG_HASH" ] || [ "$PREV_CMD_HASH" != "$NEW_CMD_HASH" ]; then
+if [ -z "\${ZSME_SKIP_LCD35_APT:-}" ]; then
+  if [ -f /etc/systemd/system/zsme-alarm-kiosk.service ]; then
+    systemctl enable zsme-alarm-kiosk.service 2>/dev/null || true
+    if [ "$REBOOT_REQ" = "0" ]; then
+      echo "Uruchamiam / restartuje usluge zsme-alarm-kiosk.service..."
+      systemctl restart zsme-alarm-kiosk.service || true
+    else
+      echo "Usluga zsme-alarm-kiosk.service jest wlaczona — uruchomi panel automatycznie po restarcie."
+    fi
+  else
+    echo ""
+    echo "UWAGA: Zainstalowano sam sterownik LCD35-show (ekran pokaze konsole/logowanie tty1)."
+    echo "       Aby uruchomic panel przyciskow alarmowych, uruchom teraz: install_rpi_alarm.sh"
+  fi
+fi
+
+if [ "$REBOOT_REQ" = "1" ]; then
+  echo "ZSME_LCD35_REBOOT_REQUIRED=1"
   echo ""
   echo "WAZNE: Zmieniono pliki startowe ($CONFIG_TXT / $CMDLINE_TXT)."
   echo "       Aby uruchomic sterownik LCD35-show, wykonaj teraz: sudo reboot"
-elif systemctl is-active --quiet zsme-alarm-kiosk.service 2>/dev/null; then
-  echo "Restartuje usluge zsme-alarm-kiosk.service..."
-  systemctl restart zsme-alarm-kiosk.service || true
 fi
 `;
 }
@@ -1642,10 +1670,10 @@ if [ "$RENDER_BACKEND" = "fbdev" ]; then
 else
   if [ "$LITE_MODE" = "true" ]; then
     echo "Tryb lekki Raspberry Pi 1 B+: instalacja minimalnego X11 bez Openbox (szybszy start i mniej RAM)..."
-    apt-get install -y --no-install-recommends python3-tk xserver-xorg-core xinit x11-xserver-utils \\
+    apt-get install -y --no-install-recommends python3-tk xserver-xorg-core xserver-xorg-legacy xinit x11-xserver-utils \\
       xserver-xorg-video-fbdev xserver-xorg-input-evdev xserver-xorg-input-libinput
   else
-    apt-get install -y python3-tk unclutter xserver-xorg xinit openbox x11-xserver-utils \\
+    apt-get install -y python3-tk unclutter xserver-xorg xserver-xorg-legacy xinit openbox x11-xserver-utils \\
       xserver-xorg-video-fbdev xserver-xorg-input-libinput
     apt-get install -y xserver-xorg-input-evdev python3-pil python3-evdev || true
   fi
@@ -1729,14 +1757,20 @@ chmod +x /usr/local/bin/zsme-alarm-panel
   printf 'LITE_MODE=%q\\n' "$LITE_MODE"
   printf 'USE_OPENBOX=%q\\n' "$USE_OPENBOX"
   cat <<'XSEOF'
+set +e
 LOG_FILE="/var/log/zsme-alarm-panel.log"
+if ! (touch "$LOG_FILE" 2>/dev/null && [ -w "$LOG_FILE" ]); then
+  LOG_FILE="/tmp/zsme-alarm-panel.log"
+fi
 exec >>"$LOG_FILE" 2>&1
 export DISPLAY="\${DISPLAY:-:0}"
 echo "=== [$(date '+%Y-%m-%d %H:%M:%S')] Start sesji X11 (model=$HARDWARE_MODEL, lite=$LITE_MODE, DISPLAY=$DISPLAY, USER=$(whoami), HOME=$HOME, FB=$FRAMEBUFFER) ==="
 
-xset s off || true
-xset -dpms || true
-xset s noblank || true
+if command -v xset >/dev/null 2>&1; then
+  xset s off || true
+  xset -dpms || true
+  xset s noblank || true
+fi
 
 if [ "$USE_OPENBOX" = "1" ]; then
   if command -v unclutter >/dev/null 2>&1; then
@@ -1785,7 +1819,7 @@ if [ "$DISPLAY_TARGET" = "lcd35_show" ]; then
   echo "Stosowanie sterownika LCD35-show (obrot=\${LCD35_ROTATE} st.)..."
   LCD35_OUT="$(ZSME_SKIP_LCD35_APT=1 /usr/local/bin/zsme-lcd35-show install "$LCD35_ROTATE" 2>&1 || true)"
   echo "$LCD35_OUT"
-  if echo "$LCD35_OUT" | grep -q "sudo reboot"; then
+  if echo "$LCD35_OUT" | grep -q "ZSME_LCD35_REBOOT_REQUIRED=1"; then
     LCD35_REBOOT_NEEDED="1"
   fi
 elif [ "$FB_DEV" = "/dev/fb1" ]; then
@@ -1843,17 +1877,49 @@ Terminal=false
 X-GNOME-Autostart-enabled=true
 DESKEOF
 
+# Skrypt przygotowujacy VT7 (ukrywa konsole logowania tty1 na LCD /dev/fb1)
+cat > /usr/local/bin/zsme-alarm-pre <<'PREEOF'
+#!/usr/bin/env bash
+set +e
+if command -v chvt >/dev/null 2>&1; then
+  chvt 7 2>/dev/null || true
+fi
+if [ -w /sys/class/graphics/fbcon/cursor_blink ]; then
+  echo 0 > /sys/class/graphics/fbcon/cursor_blink 2>/dev/null || true
+fi
+for tty_dev in /dev/tty1 /dev/tty7; do
+  if [ -w "$tty_dev" ]; then
+    printf '\\033[?25l' > "$tty_dev" 2>/dev/null || true
+  fi
+done
+exit 0
+PREEOF
+chmod +x /usr/local/bin/zsme-alarm-pre
+
+# Bezpieczny dobor uzytkownika X11: bez xserver-xorg-legacy non-root nie moze otworzyc /dev/tty7
+SERVICE_USER="$KIOSK_USER"
+SERVICE_GROUP="$KIOSK_GROUP"
+SERVICE_HOME="$USER_HOME"
+if [ "$RENDER_BACKEND" = "x11" ] && [ ! -e /usr/lib/xorg/Xorg.wrap ] && [ "$KIOSK_USER" != "root" ]; then
+  echo "UWAGA: Brak /usr/lib/xorg/Xorg.wrap — uruchamiam X11 kiosk jako root (dostep do /dev/tty7 i /dev/fb1)."
+  SERVICE_USER="root"
+  SERVICE_GROUP="root"
+  SERVICE_HOME="/root"
+fi
+
 if [ "$RENDER_BACKEND" = "fbdev" ]; then
   cat > /etc/systemd/system/zsme-alarm-kiosk.service <<SVCEOF
 [Unit]
-Description=ZSMEBellController RPi 2 Touch Alarm Panel (Direct Framebuffer)
-After=network-online.target
+Description=ZSMEBellController RPi Touch Alarm Panel (Direct Framebuffer)
+After=network.target systemd-user-sessions.service
 Wants=network-online.target
+Conflicts=getty@tty7.service
 
 [Service]
 User=root
 Environment=ZSME_FBDEV=$FB_DEV
-ExecStart=/usr/bin/python3 -u /opt/zsme-alarm-panel/rpi_alarm_panel.py --fbdev $FB_DEV
+ExecStartPre=+-/usr/local/bin/zsme-alarm-pre
+ExecStart=/usr/local/bin/zsme-alarm-panel
 Restart=always
 RestartSec=3
 StandardOutput=journal
@@ -1865,18 +1931,18 @@ SVCEOF
 else
   cat > /etc/systemd/system/zsme-alarm-kiosk.service <<SVCEOF
 [Unit]
-Description=ZSMEBellController RPi 2 Touch Alarm Panel (X11 Kiosk)
-After=network-online.target systemd-user-sessions.service
+Description=ZSMEBellController RPi Touch Alarm Panel (X11 Kiosk)
+After=network.target systemd-user-sessions.service
 Wants=network-online.target
 Conflicts=getty@tty7.service
 
 [Service]
-User=$KIOSK_USER
-Group=$KIOSK_GROUP
-Environment=HOME=$USER_HOME
+User=$SERVICE_USER
+Group=$SERVICE_GROUP
+Environment=HOME=$SERVICE_HOME
 Environment=DISPLAY=:0
 Environment=FRAMEBUFFER=$FB_DEV
-ExecStartPre=+-/bin/chvt 7
+ExecStartPre=+-/usr/local/bin/zsme-alarm-pre
 ExecStart=/usr/bin/xinit /usr/local/bin/zsme-alarm-xsession -- :0 vt7 -nolisten tcp -nocursor
 Restart=always
 RestartSec=3
@@ -1938,8 +2004,9 @@ echo ""
 echo "Log panelu (/var/log/zsme-alarm-panel.log):"
 tail -n 30 /var/log/zsme-alarm-panel.log 2>/dev/null || echo "Brak pliku logu."
 echo ""
-echo "Status uslugi zsme-alarm-kiosk:"
+echo "Status uslugi zsme-alarm-kiosk (enabled=$(systemctl is-enabled zsme-alarm-kiosk.service 2>/dev/null || echo 'brak'), fgconsole=$(fgconsole 2>/dev/null || echo '?')):"
 systemctl status zsme-alarm-kiosk.service --no-pager -n 15 2>/dev/null || true
+echo "LightDM: active=$(systemctl is-active lightdm 2>/dev/null || echo 'nie'), enabled=$(systemctl is-enabled lightdm 2>/dev/null || echo 'nie')"
 echo ""
 echo "Ostatnie bledy Xorg:"
 grep -iE '(EE|WW|fbdev|fbturbo|Screen|evdev|libinput)' /var/log/Xorg.0.log 2>/dev/null | tail -n 20 || true
@@ -1947,17 +2014,33 @@ DIAGEOF
 chmod +x /usr/local/bin/zsme-alarm-diagnose
 
 systemctl daemon-reload
-if systemctl is-active --quiet zsme-alarm-kiosk.service 2>/dev/null && [ "$LCD35_REBOOT_NEEDED" != "1" ]; then
-  echo "Restartuje aktywna usluge zsme-alarm-kiosk.service..."
-  systemctl restart zsme-alarm-kiosk.service || true
-fi
-echo ""
-echo "Instalacja zakonczona pomyslnie! (framebuffer=$FB_DEV, display=$DISPLAY_TARGET, rotate=\${LCD35_ROTATE}, backend=$RENDER_BACKEND, user=$KIOSK_USER, home=$USER_HOME)"
+systemctl enable zsme-alarm-kiosk.service || true
+
 if systemctl is-active --quiet lightdm 2>/dev/null && [ "$RENDER_BACKEND" = "x11" ]; then
-  echo "UWAGA: Wykryto aktywny LightDM na :0. Jesli uzywasz czystego kiosku bez pulpitu, wylacz go:"
-  echo "  sudo systemctl disable --now lightdm"
+  echo "UWAGA: Wykryto aktywny LightDM na :0 (moze blokowac kiosk X11!)."
+  echo "       Aby wylaczyc LightDM i oddac ekran panelowi alarmowemu:"
+  echo "       sudo systemctl disable --now lightdm && sudo systemctl restart zsme-alarm-kiosk.service"
 fi
-echo " - Wlacz i uruchom kiosk teraz: sudo systemctl enable --now zsme-alarm-kiosk.service"
+
+if [ "$LCD35_REBOOT_NEEDED" = "1" ]; then
+  echo ""
+  echo "Usluga zsme-alarm-kiosk.service zostala WLACZONA i wystartuje automatycznie po restarcie."
+elif [ -e "$FB_DEV" ]; then
+  echo "Uruchamiam / restartuje usluge zsme-alarm-kiosk.service..."
+  systemctl restart zsme-alarm-kiosk.service || true
+  sleep 2
+  KIOSK_STATE="$(systemctl is-active zsme-alarm-kiosk.service 2>/dev/null || echo 'unknown')"
+  echo "Aktualny stan uslugi zsme-alarm-kiosk.service: $KIOSK_STATE"
+  if [ "$KIOSK_STATE" != "active" ]; then
+    echo "UWAGA: Usluga nie jest aktywna — sprawdz ponizszy log i uruchom: sudo zsme-alarm-diagnose"
+    tail -n 20 /var/log/zsme-alarm-panel.log 2>/dev/null || true
+  fi
+else
+  echo "UWAGA: Urzadzenie $FB_DEV jeszcze nie istnieje — usluga zostala wlaczona i wystartuje po restarcie."
+fi
+
+echo ""
+echo "Instalacja zakonczona pomyslnie! (framebuffer=$FB_DEV, display=$DISPLAY_TARGET, rotate=\${LCD35_ROTATE}, backend=$RENDER_BACKEND, user=$SERVICE_USER, home=$SERVICE_HOME)"
 echo " - Sterownik / obrot LCD35-show: sudo zsme-lcd35-show 0|90|180|270  (lub hdmi)"
 echo " - Diagnostyka / log panelu:     sudo zsme-alarm-diagnose"
 if [ "$LCD35_REBOOT_NEEDED" = "1" ]; then
