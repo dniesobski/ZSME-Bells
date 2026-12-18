@@ -168,19 +168,39 @@ export const AlarmsView: React.FC<AlarmsViewProps> = ({
     [effectiveControllerUrl, draft.rpiApiKey, scriptOptions]
   );
 
+  const scriptQuery = useMemo(() => {
+    const params = new URLSearchParams();
+    if (draft.rpiApiKey) params.set('token', draft.rpiApiKey);
+    params.set('display', draft.rpiDisplayTarget || 'auto');
+    params.set('backend', draft.rpiRenderBackend || 'x11');
+    return params.toString();
+  }, [draft.rpiApiKey, draft.rpiDisplayTarget, draft.rpiRenderBackend]);
+
+  const installScriptUrl = `${effectiveControllerUrl}/api/alarm-panel/scripts/install_rpi_alarm.sh?${scriptQuery}`;
+  const pythonScriptUrl = `${effectiveControllerUrl}/api/alarm-panel/scripts/rpi_alarm_panel.py?${scriptQuery}`;
+
+  const curlInstallCommand = useMemo(
+    () =>
+      `curl -fsSL "${installScriptUrl}" -o install_rpi_alarm.sh && sudo bash install_rpi_alarm.sh`,
+    [installScriptUrl]
+  );
+
+  const curlPythonCommand = useMemo(
+    () =>
+      `curl -fsSL "${pythonScriptUrl}" -o /opt/zsme-alarm-panel/rpi_alarm_panel.py && sudo chmod +x /opt/zsme-alarm-panel/rpi_alarm_panel.py && sudo systemctl restart zsme-alarm-kiosk.service`,
+    [pythonScriptUrl]
+  );
+
   const terminalQuickCommands = useMemo(() => {
-    return `# 1. Na Raspberry Pi 2 (Debian Terminal lub RPi OS) utwórz i uruchom instalator (obsługuje GPIO /dev/fb1 i HDMI /dev/fb0):
-cat <<'INSTEOF' > install_rpi_alarm.sh
-${installScriptContent}
-INSTEOF
-sudo bash install_rpi_alarm.sh
+    return `# Sposób 1 (zalecany): Pobierz i uruchom instalator bezpośrednio z kontrolera:
+${curlInstallCommand}
 
-# 2. Włącz i uruchom usługę ekranu dotykowego:
-sudo systemctl enable --now zsme-alarm-kiosk.service
+# Aktualizacja samego pliku aplikacji rpi_alarm_panel.py (bez ponownej instalacji pakietów):
+${curlPythonCommand}
 
-# 3. (Opcjonalnie) Diagnostyka wykrytego ekranu GPIO / dotyku:
+# Diagnostyka wykrytego ekranu GPIO / dotyku i logów:
 sudo zsme-alarm-diagnose`;
-  }, [installScriptContent]);
+  }, [curlInstallCommand, curlPythonCommand]);
 
   const chromiumKioskCommands = useMemo(() => {
     return `# Instalacja przeglądarki Chromium Kiosk na Raspberry Pi 2 (Debian / RPi OS)
@@ -196,12 +216,45 @@ FRAMEBUFFER=/dev/fb1 DISPLAY=:0 chromium --kiosk --noerrdialogs --disable-infoba
   };
 
   const handleCopyText = async (id: string, text: string) => {
+    let copied = false;
     try {
-      await navigator.clipboard.writeText(text);
-      setCopiedId(id);
-      setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 2000);
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
     } catch {
-      showTempAction('Nie udało się skopiować do schowka.', 'error');
+      copied = false;
+    }
+
+    if (!copied && typeof document !== 'undefined') {
+      try {
+        const textarea = document.createElement('textarea');
+        textarea.value = text;
+        textarea.setAttribute('readonly', '');
+        textarea.style.position = 'fixed';
+        textarea.style.top = '-9999px';
+        textarea.style.left = '-9999px';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.focus();
+        textarea.select();
+        textarea.setSelectionRange(0, text.length);
+        copied = document.execCommand('copy');
+        document.body.removeChild(textarea);
+      } catch {
+        copied = false;
+      }
+    }
+
+    if (copied) {
+      setCopiedId(id);
+      showTempAction('Skopiowano do schowka.', 'success');
+      setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 2000);
+    } else {
+      showTempAction(
+        'Przeglądarka zablokowała automatyczne kopiowanie — zaznacz tekst w polu poniżej i użyj Ctrl+C.',
+        'error'
+      );
     }
   };
 
@@ -927,6 +980,100 @@ FRAMEBUFFER=/dev/fb1 DISPLAY=:0 chromium --kiosk --noerrdialogs --disable-infoba
               </div>
             </div>
 
+            {/* Direct Controller Download Links & One-Line Terminal Commands */}
+            <div className="bg-slate-900/75 border border-slate-700/70 rounded-xl p-4 space-y-3.5">
+              <div>
+                <div className="font-semibold text-slate-200 mb-1">
+                  Bezpośrednie linki do pobrania z kontrolera (dla Raspberry Pi)
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  Skopiuj link lub krótkie polecenie <code className="text-emerald-300">curl</code> i wklej w terminalu Raspberry Pi — działa również bez HTTPS w sieci szkolnej LAN.
+                </p>
+              </div>
+
+              {/* install_rpi_alarm.sh row */}
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-mono font-semibold text-emerald-300">install_rpi_alarm.sh</span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleCopyText('url_install', installScriptUrl)}
+                      className="px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 flex items-center gap-1 cursor-pointer"
+                    >
+                      <Copy className="w-3 h-3" />
+                      <span>{copiedId === 'url_install' ? 'Skopiowano link!' : 'Kopiuj link'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleCopyText('curl_install', curlInstallCommand)}
+                      className="px-2.5 py-1 rounded-md bg-emerald-700 hover:bg-emerald-600 text-white font-semibold flex items-center gap-1 cursor-pointer"
+                    >
+                      <Terminal className="w-3 h-3" />
+                      <span>{copiedId === 'curl_install' ? 'Skopiowano!' : 'Kopiuj polecenie curl'}</span>
+                    </button>
+                    <a
+                      href={installScriptUrl}
+                      download="install_rpi_alarm.sh"
+                      className="px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-600 text-emerald-300 flex items-center gap-1"
+                    >
+                      <Download className="w-3 h-3" />
+                      <span>Pobierz z serwera</span>
+                    </a>
+                  </div>
+                </div>
+                <input
+                  type="text"
+                  readOnly
+                  value={installScriptUrl}
+                  onFocus={(e) => e.currentTarget.select()}
+                  aria-label="Link do pobrania install_rpi_alarm.sh"
+                  className="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 font-mono text-[11px] text-slate-300 focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              {/* rpi_alarm_panel.py row */}
+              <div className="space-y-1.5 pt-2 border-t border-slate-800/80">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-mono font-semibold text-amber-300">rpi_alarm_panel.py</span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleCopyText('url_python', pythonScriptUrl)}
+                      className="px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 flex items-center gap-1 cursor-pointer"
+                    >
+                      <Copy className="w-3 h-3" />
+                      <span>{copiedId === 'url_python' ? 'Skopiowano link!' : 'Kopiuj link'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleCopyText('curl_python', curlPythonCommand)}
+                      className="px-2.5 py-1 rounded-md bg-amber-600 hover:bg-amber-500 text-slate-950 font-semibold flex items-center gap-1 cursor-pointer"
+                    >
+                      <Terminal className="w-3 h-3" />
+                      <span>{copiedId === 'curl_python' ? 'Skopiowano!' : 'Kopiuj polecenie curl'}</span>
+                    </button>
+                    <a
+                      href={pythonScriptUrl}
+                      download="rpi_alarm_panel.py"
+                      className="px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-600 text-amber-300 flex items-center gap-1"
+                    >
+                      <Download className="w-3 h-3" />
+                      <span>Pobierz z serwera</span>
+                    </a>
+                  </div>
+                </div>
+                <input
+                  type="text"
+                  readOnly
+                  value={pythonScriptUrl}
+                  onFocus={(e) => e.currentTarget.select()}
+                  aria-label="Link do pobrania rpi_alarm_panel.py"
+                  className="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 font-mono text-[11px] text-slate-300 focus:outline-none focus:border-amber-500"
+                />
+              </div>
+            </div>
+
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="text-slate-300">
                 Lekka natywna aplikacja <code className="text-amber-300">Python 3</code> — automatycznie skaluje układ 4 przycisków pod małe ekrany GPIO (<code className="text-slate-200">320x240</code>, <code className="text-slate-200">480x320</code>) oraz HDMI (<code className="text-slate-200">800x480+</code>).
@@ -950,16 +1097,16 @@ FRAMEBUFFER=/dev/fb1 DISPLAY=:0 chromium --kiosk --noerrdialogs --disable-infoba
                 </button>
                 <button
                   type="button"
-                  onClick={() => handleCopyText('cmd_python', terminalQuickCommands)}
+                  onClick={() => handleCopyText('cmd_full_install', installScriptContent)}
                   className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-700 border border-slate-600 text-amber-300 font-semibold flex items-center gap-1.5 cursor-pointer"
                 >
                   <Copy className="w-3.5 h-3.5" />
-                  <span>{copiedId === 'cmd_python' ? 'Skopiowano!' : 'Kopiuj skrypt do terminala RPi'}</span>
+                  <span>{copiedId === 'cmd_full_install' ? 'Skopiowano!' : 'Kopiuj pełny kod .sh'}</span>
                 </button>
               </div>
             </div>
 
-            <pre className="bg-slate-950 border border-slate-800 rounded-xl p-4 text-[11px] font-mono text-emerald-300 overflow-x-auto max-h-80 leading-relaxed">
+            <pre className="bg-slate-950 border border-slate-800 rounded-xl p-4 text-[11px] font-mono text-emerald-300 overflow-x-auto max-h-64 leading-relaxed select-all">
               {terminalQuickCommands}
             </pre>
 

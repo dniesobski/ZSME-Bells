@@ -18,6 +18,7 @@ import {
   INITIAL_CONFIG,
 } from './src/data/defaultConfig';
 import { PRESET_SOUNDS, getPresetWavBytes } from './src/utils/wavGenerator';
+import { buildRpiInstallScript, buildRpiPythonApp } from './src/utils/rpiAlarmScripts';
 import {
   ActiveAlarmState,
   AlarmButtonColor,
@@ -5727,6 +5728,90 @@ app.get('/api/alarm-panel/state', (req: Request, res: Response) => {
       soundName: findSoundNameById(b.soundId),
     })),
   });
+});
+
+function resolveSafeControllerOrigin(req: Request, configuredUrl?: string): string {
+  const tryParseOrigin = (raw: string): string | null => {
+    try {
+      const parsed = new URL(raw.trim());
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+      if (parsed.username || parsed.password) return null;
+      const host = parsed.host;
+      if (!/^(?:[a-zA-Z0-9.-]+|\[[a-fA-F0-9:]+\])(?::\d{1,5})?$/.test(host)) return null;
+      return `${parsed.protocol}//${host}`;
+    } catch {
+      return null;
+    }
+  };
+
+  if (configuredUrl && configuredUrl.trim()) {
+    const parsed = tryParseOrigin(configuredUrl);
+    if (parsed) return parsed;
+  }
+
+  const forwardedProtoRaw = typeof req.headers['x-forwarded-proto'] === 'string'
+    ? req.headers['x-forwarded-proto'].split(',')[0].trim().toLowerCase()
+    : '';
+  const proto = forwardedProtoRaw === 'https' || req.secure ? 'https' : 'http';
+  const rawHostHeader =
+    (typeof req.headers['x-forwarded-host'] === 'string' && req.headers['x-forwarded-host']) ||
+    (typeof req.headers.host === 'string' && req.headers.host) ||
+    '';
+  const firstHost = rawHostHeader.split(',')[0].trim();
+  const fromHeader = firstHost ? tryParseOrigin(`${proto}://${firstHost}`) : null;
+  if (fromHeader) return fromHeader;
+  return `http://127.0.0.1:${Number(PORT) || 3000}`;
+}
+
+function resolveRpiScriptParams(req: Request) {
+  const alarmCfg = getAlarmSystemConfig();
+  const validTargets: RpiDisplayTarget[] = ['auto', 'gpio_fb1', 'hdmi_fb0'];
+  const validBackends: RpiRenderBackend[] = ['x11', 'fbdev'];
+
+  const qDisplay = typeof req.query.display === 'string' ? req.query.display.trim() : '';
+  const qBackend = typeof req.query.backend === 'string' ? req.query.backend.trim() : '';
+
+  const displayTarget: RpiDisplayTarget = validTargets.includes(qDisplay as RpiDisplayTarget)
+    ? (qDisplay as RpiDisplayTarget)
+    : alarmCfg.rpiDisplayTarget || 'auto';
+  const renderBackend: RpiRenderBackend = validBackends.includes(qBackend as RpiRenderBackend)
+    ? (qBackend as RpiRenderBackend)
+    : alarmCfg.rpiRenderBackend || 'x11';
+
+  const controllerOrigin = resolveSafeControllerOrigin(req, alarmCfg.controllerHostUrl);
+  return {
+    controllerOrigin,
+    token: alarmCfg.rpiApiKey,
+    options: { displayTarget, renderBackend },
+  };
+}
+
+app.get('/api/alarm-panel/scripts/install_rpi_alarm.sh', (req: Request, res: Response) => {
+  const caller = resolveAlarmPanelCaller(req, false);
+  if (!caller.ok) {
+    return res.status(caller.status).type('text/plain; charset=utf-8').send(`# ${caller.error}\n`);
+  }
+  const { controllerOrigin, token, options } = resolveRpiScriptParams(req);
+  const content = buildRpiInstallScript(controllerOrigin, token, options);
+  res.setHeader('Content-Type', 'text/x-shellscript; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="install_rpi_alarm.sh"');
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.send(content);
+});
+
+app.get('/api/alarm-panel/scripts/rpi_alarm_panel.py', (req: Request, res: Response) => {
+  const caller = resolveAlarmPanelCaller(req, false);
+  if (!caller.ok) {
+    return res.status(caller.status).type('text/plain; charset=utf-8').send(`# ${caller.error}\n`);
+  }
+  const { controllerOrigin, token, options } = resolveRpiScriptParams(req);
+  const content = buildRpiPythonApp(controllerOrigin, token, options);
+  res.setHeader('Content-Type', 'text/x-python; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="rpi_alarm_panel.py"');
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.send(content);
 });
 
 app.post('/api/alarm-panel/trigger', async (req: Request, res: Response) => {
