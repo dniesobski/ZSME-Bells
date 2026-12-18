@@ -174,16 +174,22 @@ class RpiAlarmApp:
         self.root.title("ZSME Panel Alarmowy RPi")
         self.root.configure(bg="#020617")
 
+        self.root.update_idletasks()
         sw = max(320, self.root.winfo_screenwidth() or 480)
         sh = max(240, self.root.winfo_screenheight() or 320)
+        print(
+            f"[RPi Alarm] Start X11: {sw}x{sh}, DISPLAY={os.environ.get('DISPLAY', '?')}, "
+            f"FRAMEBUFFER={os.environ.get('FRAMEBUFFER', '?')}, URL={self.controller_url}",
+            flush=True,
+        )
         if not windowed:
             self.root.geometry(f"{sw}x{sh}+0+0")
-            self.root.attributes("-fullscreen", True)
+            self.root.after(150, lambda: self._enter_fullscreen(sw, sh))
         else:
             self.root.geometry("480x320" if sw <= 600 else "800x480")
 
-        self.root.bind("<Escape>", lambda _e: self.root.attributes("-fullscreen", False))
-        self.root.bind("<F11>", lambda _e: self.root.attributes("-fullscreen", True))
+        self.root.bind("<Escape>", lambda _e: self._exit_fullscreen())
+        self.root.bind("<F11>", lambda _e: self._enter_fullscreen(sw, sh))
         self.root.bind("<Configure>", self._on_configure)
 
         # Top Status Bar
@@ -266,8 +272,34 @@ class RpiAlarmApp:
 
         self.apply_responsive_layout(sw, sh)
         self.render_buttons()
+        self.root.update_idletasks()
+        self.root.lift()
         self.schedule_clock_tick()
         self.schedule_poll()
+
+    def _enter_fullscreen(self, sw: int, sh: int):
+        try:
+            self.root.geometry(f"{sw}x{sh}+0+0")
+            self.root.attributes("-fullscreen", True)
+        except Exception as exc:
+            print(f"[RPi Alarm] Ostrzezenie fullscreen: {exc}", flush=True)
+            try:
+                self.root.geometry(f"{sw}x{sh}+0+0")
+                self.root.overrideredirect(True)
+            except Exception:
+                pass
+        try:
+            self.root.lift()
+            self.root.focus_force()
+        except Exception:
+            pass
+
+    def _exit_fullscreen(self):
+        try:
+            self.root.overrideredirect(False)
+            self.root.attributes("-fullscreen", False)
+        except Exception:
+            pass
 
     def _on_configure(self, event):
         if event.widget is not self.root:
@@ -872,9 +904,15 @@ def main():
         app.run()
         return
 
-    root = tk.Tk()
-    RpiAlarmApp(root, windowed=windowed)
-    root.mainloop()
+    try:
+        root = tk.Tk()
+        RpiAlarmApp(root, windowed=windowed)
+        root.mainloop()
+    except Exception:
+        import traceback
+        print("[RPi Alarm] Blad krytyczny GUI Tkinter:", file=sys.stderr, flush=True)
+        traceback.print_exc()
+        sys.exit(1)
 
 
 if __name__ == "__main__":
@@ -915,6 +953,14 @@ fi
 if ! id "$KIOSK_USER" >/dev/null 2>&1; then
   KIOSK_USER="root"
 fi
+KIOSK_GROUP="$(id -gn "$KIOSK_USER")"
+if [ "$KIOSK_USER" = "root" ]; then
+  USER_HOME="/root"
+else
+  USER_HOME="$(getent passwd "$KIOSK_USER" | cut -d: -f6 || true)"
+  [ -n "$USER_HOME" ] || USER_HOME="/home/$KIOSK_USER"
+fi
+echo "Uzytkownik kiosku: $KIOSK_USER:$KIOSK_GROUP (HOME=$USER_HOME)"
 
 echo "=== [1/5] Wykrywanie wyswietlacza Raspberry Pi 2 (HDMI vs GPIO SPI /dev/fb1) ==="
 FB_DEV="/dev/fb0"
@@ -971,26 +1017,67 @@ cat > "$APP_DIR/config.json" <<EOF
 }
 EOF
 chmod 640 "$APP_DIR/config.json"
-chown -R "$KIOSK_USER:$KIOSK_USER" "$APP_DIR" || true
+chown -R "$KIOSK_USER:$KIOSK_GROUP" "$APP_DIR" || true
 
 cat > "$APP_DIR/rpi_alarm_panel.py" <<'PYEOF'
 ${buildRpiPythonApp(defaultControllerUrl, defaultToken, options)}
 PYEOF
 chmod +x "$APP_DIR/rpi_alarm_panel.py"
 
+LOG_FILE="/var/log/zsme-alarm-panel.log"
+touch "$LOG_FILE"
+chown "$KIOSK_USER:$KIOSK_GROUP" "$LOG_FILE" || true
+chmod 664 "$LOG_FILE" || true
+
 if [ "$RENDER_BACKEND" = "fbdev" ]; then
   cat > /usr/local/bin/zsme-alarm-panel <<BINEOF
 #!/usr/bin/env bash
-exec python3 /opt/zsme-alarm-panel/rpi_alarm_panel.py --fbdev "$FB_DEV" "\$@"
+exec python3 -u /opt/zsme-alarm-panel/rpi_alarm_panel.py --fbdev "$FB_DEV" "\$@"
 BINEOF
 else
+  if ! python3 -c "import tkinter" >/dev/null 2>&1; then
+    echo "BLAD: Pakiet python3-tk nie dziala poprawnie. Ponawiam instalacje python3-tk..."
+    apt-get install -y --reinstall python3-tk
+  fi
   cat > /usr/local/bin/zsme-alarm-panel <<BINEOF
 #!/usr/bin/env bash
 export FRAMEBUFFER="$FB_DEV"
-exec python3 /opt/zsme-alarm-panel/rpi_alarm_panel.py "\$@"
+export DISPLAY="\${DISPLAY:-:0}"
+exec python3 -u /opt/zsme-alarm-panel/rpi_alarm_panel.py "\$@"
 BINEOF
 fi
 chmod +x /usr/local/bin/zsme-alarm-panel
+
+cat > /usr/local/bin/zsme-alarm-xsession <<XSEOF
+#!/usr/bin/env bash
+LOG_FILE="/var/log/zsme-alarm-panel.log"
+exec >>"\$LOG_FILE" 2>&1
+export FRAMEBUFFER="$FB_DEV"
+export DISPLAY="\${DISPLAY:-:0}"
+echo "=== [\$(date '+%Y-%m-%d %H:%M:%S')] Start sesji X11 (DISPLAY=\$DISPLAY, USER=\$(whoami), HOME=\$HOME, FB=\$FRAMEBUFFER) ==="
+
+xset s off || true
+xset -dpms || true
+xset s noblank || true
+
+if command -v unclutter >/dev/null 2>&1; then
+  unclutter -idle 0.5 -root &
+fi
+
+if command -v openbox >/dev/null 2>&1; then
+  openbox &
+  sleep 1
+fi
+
+while true; do
+  echo "[\$(date '+%Y-%m-%d %H:%M:%S')] Uruchamianie zsme-alarm-panel..."
+  /usr/local/bin/zsme-alarm-panel
+  RC=\$?
+  echo "[\$(date '+%Y-%m-%d %H:%M:%S')] zsme-alarm-panel zakonczyl sie (kod=\$RC) — restart za 2s"
+  sleep 2
+done
+XSEOF
+chmod +x /usr/local/bin/zsme-alarm-xsession
 
 echo "=== [4/5] Konfiguracja X11 dla ekranow GPIO (/dev/fb1) i uprawnien systemd ==="
 if [ "$KIOSK_USER" != "root" ]; then
@@ -1072,7 +1159,7 @@ Wants=network-online.target
 [Service]
 User=root
 Environment=ZSME_FBDEV=$FB_DEV
-ExecStart=/usr/bin/python3 /opt/zsme-alarm-panel/rpi_alarm_panel.py --fbdev $FB_DEV
+ExecStart=/usr/bin/python3 -u /opt/zsme-alarm-panel/rpi_alarm_panel.py --fbdev $FB_DEV
 Restart=always
 RestartSec=3
 StandardOutput=journal
@@ -1091,10 +1178,12 @@ Conflicts=getty@tty7.service
 
 [Service]
 User=$KIOSK_USER
-Environment=HOME=/home/$KIOSK_USER
+Group=$KIOSK_GROUP
+Environment=HOME=$USER_HOME
+Environment=DISPLAY=:0
 Environment=FRAMEBUFFER=$FB_DEV
 ExecStartPre=+-/bin/chvt 7
-ExecStart=/usr/bin/xinit /usr/bin/openbox-session -- :0 vt7 -nolisten tcp -nocursor
+ExecStart=/usr/bin/xinit /usr/local/bin/zsme-alarm-xsession -- :0 vt7 -nolisten tcp -nocursor
 Restart=always
 RestartSec=3
 StandardOutput=journal
@@ -1105,21 +1194,19 @@ WantedBy=multi-user.target
 SVCEOF
 fi
 
-USER_HOME="/home/$KIOSK_USER"
-if [ "$KIOSK_USER" = "root" ]; then
-  USER_HOME="/root"
-fi
 if [ -d "$USER_HOME" ]; then
   mkdir -p "$USER_HOME/.config/openbox"
   cat > "$USER_HOME/.config/openbox/autostart" <<OBEOF
+#!/bin/sh
 export FRAMEBUFFER="$FB_DEV"
-xset s off &
-xset -dpms &
-xset s noblank &
-unclutter -idle 0.5 -root &
-/usr/local/bin/zsme-alarm-panel &
+xset s off 2>/dev/null || true
+xset -dpms 2>/dev/null || true
+xset s noblank 2>/dev/null || true
+command -v unclutter >/dev/null 2>&1 && unclutter -idle 0.5 -root &
+/usr/local/bin/zsme-alarm-panel >>/var/log/zsme-alarm-panel.log 2>&1 &
 OBEOF
-  chown -R "$KIOSK_USER:$KIOSK_USER" "$USER_HOME/.config" || true
+  chmod +x "$USER_HOME/.config/openbox/autostart"
+  chown -R "$KIOSK_USER:$KIOSK_GROUP" "$USER_HOME/.config" || true
 fi
 
 cat > /usr/local/bin/zsme-alarm-diagnose <<'DIAGEOF'
@@ -1132,15 +1219,17 @@ for fb in /sys/class/graphics/fb*; do
   echo "  $(basename "$fb"): name=$(cat "$fb/name" 2>/dev/null) size=$(cat "$fb/virtual_size" 2>/dev/null) bpp=$(cat "$fb/bits_per_pixel" 2>/dev/null)"
 done
 echo ""
-echo "Urzadzenia SPI:"
-ls -l /dev/spidev* 2>/dev/null || echo "Brak /dev/spidev*"
+echo "Test Python3 + Tkinter:"
+python3 -c "import tkinter; print('TK_OK, version=', tkinter.TkVersion)" 2>&1 || true
+echo ""
+echo "Aktywne procesy X11 / panelu:"
+ps aux | grep -E 'Xorg|xinit|openbox|zsme|rpi_alarm' | grep -v grep || echo "Brak uruchomionych procesow!"
 echo ""
 echo "Urzadzenia dotykowe:"
 grep -B2 -A4 -iE 'touch|ads7846|xpt2046|goodix|ft5' /proc/bus/input/devices 2>/dev/null || echo "Nie znaleziono w /proc/bus/input/devices"
 echo ""
-echo "Konfiguracja X11:"
-ls -la /etc/X11/xorg.conf.d/ 2>/dev/null
-cat /etc/X11/Xwrapper.config 2>/dev/null || true
+echo "Log panelu (/var/log/zsme-alarm-panel.log):"
+tail -n 30 /var/log/zsme-alarm-panel.log 2>/dev/null || echo "Brak pliku logu."
 echo ""
 echo "Status uslugi zsme-alarm-kiosk:"
 systemctl status zsme-alarm-kiosk.service --no-pager -n 15 2>/dev/null || true
@@ -1151,13 +1240,17 @@ DIAGEOF
 chmod +x /usr/local/bin/zsme-alarm-diagnose
 
 systemctl daemon-reload
+if systemctl is-active --quiet zsme-alarm-kiosk.service 2>/dev/null; then
+  echo "Restartuje aktywna usluge zsme-alarm-kiosk.service..."
+  systemctl restart zsme-alarm-kiosk.service || true
+fi
 echo ""
-echo "Instalacja zakonczona pomyslnie! (framebuffer=$FB_DEV, backend=$RENDER_BACKEND)"
+echo "Instalacja zakonczona pomyslnie! (framebuffer=$FB_DEV, backend=$RENDER_BACKEND, user=$KIOSK_USER, home=$USER_HOME)"
 if systemctl is-active --quiet lightdm 2>/dev/null && [ "$RENDER_BACKEND" = "x11" ]; then
   echo "UWAGA: Wykryto aktywny LightDM na :0. Jesli uzywasz czystego kiosku bez pulpitu, wylacz go:"
   echo "  sudo systemctl disable --now lightdm"
 fi
 echo " - Wlacz i uruchom kiosk teraz: sudo systemctl enable --now zsme-alarm-kiosk.service"
-echo " - Diagnostyka ekranu GPIO:      sudo zsme-alarm-diagnose"
+echo " - Diagnostyka / log panelu:     sudo zsme-alarm-diagnose"
 `;
 }

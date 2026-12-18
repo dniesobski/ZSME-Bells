@@ -966,17 +966,17 @@ FRAMEBUFFER=/dev/fb1 DISPLAY=:0 chromium --kiosk --noerrdialogs --disable-infoba
             {/* GPIO Display Diagnostics Box */}
             <div className="bg-amber-950/25 border border-amber-700/50 rounded-xl p-4 space-y-2 text-[11px] text-amber-100/90">
               <div className="font-bold text-amber-300 text-xs">
-                Ekran podłączony przez GPIO był czarny/biały lub pokazywał tylko terminal?
+                Ekran jest czarny, ale po dotknięciu pojawia się kursor (lub nie ma przycisków)?
               </div>
               <ul className="list-disc pl-4 space-y-1 text-slate-300">
                 <li>
-                  <strong>Przekierowanie na /dev/fb1 + uprawnienia systemd:</strong> Zaktualizowany instalator automatycznie konfiguruje <code className="text-amber-300">/etc/X11/xorg.conf.d/99-zsme-fbdev.conf</code> na <code className="text-amber-300">/dev/fb1</code>, instaluje <code className="text-amber-300">xserver-xorg-video-fbdev</code> oraz ustawia <code className="text-amber-300">Xwrapper.config</code> (<code className="text-slate-200">needs_root_rights=yes</code>), aby usługa systemd mogła uruchomić ekran bez zalogowanego pulpitu.
+                  <strong>Co to oznacza:</strong> Widoczny kursor oznacza, że ekran GPIO (<code className="text-amber-300">/dev/fb1</code>), X11 i dotyk działają poprawnie — nie wystartowało jedynie okno aplikacji <code className="text-amber-300">rpi_alarm_panel.py</code> (wcześniejszy instalator polegał na <code className="text-slate-200">openbox-session</code> i błędnie ustawiał <code className="text-slate-200">HOME=/home/root</code> przy uruchomieniu jako root).
                 </li>
                 <li>
-                  <strong>Sprawdź czy jądro widzi ekran GPIO:</strong> Wykonaj na RPi 2 komendę <code className="text-emerald-300">ls -l /dev/fb*</code> oraz <code className="text-emerald-300">sudo zsme-alarm-diagnose</code>. Jeśli na liście nie ma <code className="text-amber-300">/dev/fb1</code>, włącz SPI i nakładkę ekranu w <code className="text-slate-200">/boot/firmware/config.txt</code> (lub <code className="text-slate-200">/boot/config.txt</code>), np. <code className="text-slate-200">dtparam=spi=on</code> i odpowiedni <code className="text-slate-200">dtoverlay=</code> (lub sterownik <code className="text-slate-200">LCD-show</code> dla Twojego modelu ekranu), a następnie uruchom ponownie RPi.
+                  <strong>Poprawka w nowym instalatorze:</strong> Skrypt uruchamia teraz panel bezpośrednio przez <code className="text-amber-300">/usr/local/bin/zsme-alarm-xsession</code> z automatycznym restartem, poprawnym <code className="text-slate-200">HOME</code>, bezpiecznym trybem pełnoekranowym Tkinter i pełnym logowaniem do <code className="text-emerald-300">/var/log/zsme-alarm-panel.log</code>. Pobierz i uruchom ponownie <code className="text-emerald-300">install_rpi_alarm.sh</code>.
                 </li>
                 <li>
-                  <strong>Tryb awaryjny bez X11:</strong> Jeśli używasz bardzo okrojonego Debiana, wybierz wyżej silnik <strong>Bezpośredni Framebuffer</strong> (lub uruchom ręcznie <code className="text-emerald-300">sudo python3 /opt/zsme-alarm-panel/rpi_alarm_panel.py --fbdev /dev/fb1</code>).
+                  <strong>Diagnostyka w razie problemów:</strong> Wykonaj <code className="text-emerald-300">sudo zsme-alarm-diagnose</code> (pokazuje status procesów Xorg/panelu, test Tkinter oraz ostatnie linijki logu). Jeśli nadal chcesz ominąć X11, wybierz silnik <strong>Bezpośredni Framebuffer</strong>.
                 </li>
               </ul>
             </div>
