@@ -18,7 +18,12 @@ import {
   INITIAL_CONFIG,
 } from './src/data/defaultConfig';
 import { PRESET_SOUNDS, getPresetWavBytes } from './src/utils/wavGenerator';
-import { buildRpiInstallScript, buildRpiPythonApp } from './src/utils/rpiAlarmScripts';
+import {
+  buildLcd35DriverScript,
+  buildRpiInstallScript,
+  buildRpiPythonApp,
+  normalizeLcd35Rotation,
+} from './src/utils/rpiAlarmScripts';
 import {
   ActiveAlarmState,
   AlarmButtonColor,
@@ -45,6 +50,7 @@ import {
   RemoteBellFile,
   RemoteBellScanResult,
   RpiDisplayTarget,
+  RpiLcd35Rotation,
   RpiHardwareModel,
   RpiRenderBackend,
   SoundTrack,
@@ -300,12 +306,13 @@ function normalizeAlarmConfigOnBoot(raw: unknown): { value: AlarmSystemConfig; c
     };
   });
 
-  const validDisplayTargets: RpiDisplayTarget[] = ['auto', 'gpio_fb1', 'hdmi_fb0'];
+  const validDisplayTargets: RpiDisplayTarget[] = ['auto', 'gpio_fb1', 'hdmi_fb0', 'lcd35_show'];
   const rpiDisplayTarget: RpiDisplayTarget = validDisplayTargets.includes(
     src.rpiDisplayTarget as RpiDisplayTarget
   )
     ? (src.rpiDisplayTarget as RpiDisplayTarget)
     : 'auto';
+  const rpiLcd35Rotation: RpiLcd35Rotation = normalizeLcd35Rotation(src.rpiLcd35Rotation);
   const validRenderBackends: RpiRenderBackend[] = ['x11', 'fbdev'];
   const rpiRenderBackend: RpiRenderBackend = validRenderBackends.includes(
     src.rpiRenderBackend as RpiRenderBackend
@@ -330,6 +337,7 @@ function normalizeAlarmConfigOnBoot(raw: unknown): { value: AlarmSystemConfig; c
       pauseSchoolBellsDuringAlarm:
         typeof src.pauseSchoolBellsDuringAlarm === 'boolean' ? src.pauseSchoolBellsDuringAlarm : true,
       rpiDisplayTarget,
+      rpiLcd35Rotation,
       rpiRenderBackend,
       rpiHardwareModel,
     },
@@ -5773,13 +5781,16 @@ function resolveSafeControllerOrigin(req: Request, configuredUrl?: string): stri
 
 function resolveRpiScriptParams(req: Request) {
   const alarmCfg = getAlarmSystemConfig();
-  const validTargets: RpiDisplayTarget[] = ['auto', 'gpio_fb1', 'hdmi_fb0'];
+  const validTargets: RpiDisplayTarget[] = ['auto', 'gpio_fb1', 'hdmi_fb0', 'lcd35_show'];
   const validBackends: RpiRenderBackend[] = ['x11', 'fbdev'];
   const validModels: RpiHardwareModel[] = ['auto', 'rpi1_bplus', 'rpi2_plus'];
+  const validRotations: RpiLcd35Rotation[] = [0, 90, 180, 270];
 
   const qDisplay = typeof req.query.display === 'string' ? req.query.display.trim() : '';
   const qBackend = typeof req.query.backend === 'string' ? req.query.backend.trim() : '';
   const qModel = typeof req.query.model === 'string' ? req.query.model.trim() : '';
+  const qRotateRaw = typeof req.query.rotate === 'string' ? req.query.rotate.trim() : '';
+  const qRotateNum = qRotateRaw ? Number(qRotateRaw) : NaN;
 
   const displayTarget: RpiDisplayTarget = validTargets.includes(qDisplay as RpiDisplayTarget)
     ? (qDisplay as RpiDisplayTarget)
@@ -5790,12 +5801,15 @@ function resolveRpiScriptParams(req: Request) {
   const hardwareModel: RpiHardwareModel = validModels.includes(qModel as RpiHardwareModel)
     ? (qModel as RpiHardwareModel)
     : alarmCfg.rpiHardwareModel || 'auto';
+  const lcd35Rotation: RpiLcd35Rotation = validRotations.includes(qRotateNum as RpiLcd35Rotation)
+    ? (qRotateNum as RpiLcd35Rotation)
+    : normalizeLcd35Rotation(alarmCfg.rpiLcd35Rotation);
 
   const controllerOrigin = resolveSafeControllerOrigin(req, alarmCfg.controllerHostUrl);
   return {
     controllerOrigin,
     token: alarmCfg.rpiApiKey,
-    options: { displayTarget, renderBackend, hardwareModel },
+    options: { displayTarget, renderBackend, hardwareModel, lcd35Rotation },
   };
 }
 
@@ -5808,6 +5822,30 @@ app.get('/api/alarm-panel/scripts/install_rpi_alarm.sh', (req: Request, res: Res
   const content = buildRpiInstallScript(controllerOrigin, token, options);
   res.setHeader('Content-Type', 'text/x-shellscript; charset=utf-8');
   res.setHeader('Content-Disposition', 'attachment; filename="install_rpi_alarm.sh"');
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.send(content);
+});
+
+app.get('/api/alarm-panel/scripts/install_lcd35_show.sh', (req: Request, res: Response) => {
+  const caller = resolveAlarmPanelCaller(req, false);
+  if (!caller.ok) {
+    return res.status(caller.status).type('text/plain; charset=utf-8').send(`# ${caller.error}\n`);
+  }
+  const { options } = resolveRpiScriptParams(req);
+  const qMode = typeof req.query.mode === 'string' ? req.query.mode.trim() : '';
+  const validModes: ('install' | 'rotate' | 'hdmi')[] = ['install', 'rotate', 'hdmi'];
+  const defaultMode: 'install' | 'rotate' | 'hdmi' = validModes.includes(
+    qMode as 'install' | 'rotate' | 'hdmi'
+  )
+    ? (qMode as 'install' | 'rotate' | 'hdmi')
+    : 'install';
+  const content = buildLcd35DriverScript({
+    defaultRotate: options.lcd35Rotation,
+    defaultMode,
+  });
+  res.setHeader('Content-Type', 'text/x-shellscript; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="install_lcd35_show.sh"');
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.send(content);

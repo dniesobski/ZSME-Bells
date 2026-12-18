@@ -1,9 +1,66 @@
-import { RpiDisplayTarget, RpiHardwareModel, RpiRenderBackend } from '../types/bell';
+import {
+  RpiDisplayTarget,
+  RpiHardwareModel,
+  RpiLcd35Rotation,
+  RpiRenderBackend,
+} from '../types/bell';
 
 export interface RpiScriptOptions {
   displayTarget?: RpiDisplayTarget;
   renderBackend?: RpiRenderBackend;
   hardwareModel?: RpiHardwareModel;
+  lcd35Rotation?: RpiLcd35Rotation;
+}
+
+export function normalizeLcd35Rotation(value: unknown): RpiLcd35Rotation {
+  const num = Number(value);
+  if (num === 0 || num === 90 || num === 180 || num === 270) return num;
+  return 90;
+}
+
+export function getLcd35RotationProfile(rotation?: RpiLcd35Rotation): {
+  rotate: RpiLcd35Rotation;
+  matrix: string;
+  swapXy: boolean;
+  invertX: boolean;
+  invertY: boolean;
+} {
+  const rotate = normalizeLcd35Rotation(rotation);
+  switch (rotate) {
+    case 0:
+      return {
+        rotate: 0,
+        matrix: '1 0 0 0 1 0 0 0 1',
+        swapXy: false,
+        invertX: false,
+        invertY: false,
+      };
+    case 180:
+      return {
+        rotate: 180,
+        matrix: '-1 0 1 0 -1 1 0 0 1',
+        swapXy: false,
+        invertX: true,
+        invertY: true,
+      };
+    case 270:
+      return {
+        rotate: 270,
+        matrix: '0 1 0 -1 0 1 0 0 1',
+        swapXy: true,
+        invertX: false,
+        invertY: true,
+      };
+    case 90:
+    default:
+      return {
+        rotate: 90,
+        matrix: '0 -1 1 1 0 0 0 0 1',
+        swapXy: true,
+        invertX: true,
+        invertY: false,
+      };
+  }
 }
 
 export function buildRpiPythonApp(
@@ -13,8 +70,14 @@ export function buildRpiPythonApp(
 ): string {
   const safeUrl = (defaultControllerUrl || 'http://192.168.1.10:3000').replace(/"/g, '\\"');
   const safeTok = (defaultToken || '').replace(/"/g, '\\"');
-  const defaultFb = options?.displayTarget === 'gpio_fb1' ? '/dev/fb1' : '';
+  const isLcd35 = options?.displayTarget === 'lcd35_show';
+  const defaultFb =
+    options?.displayTarget === 'gpio_fb1' || isLcd35 ? '/dev/fb1' : '';
   const defaultLite = options?.hardwareModel === 'rpi1_bplus' ? 'True' : 'False';
+  const lcd35Profile = getLcd35RotationProfile(options?.lcd35Rotation);
+  const defaultSwapXy = isLcd35 && lcd35Profile.swapXy ? 'True' : 'False';
+  const defaultInvertX = isLcd35 && lcd35Profile.invertX ? 'True' : 'False';
+  const defaultInvertY = isLcd35 && lcd35Profile.invertY ? 'True' : 'False';
 
   return `#!/usr/bin/env python3
 """
@@ -45,6 +108,9 @@ DEFAULT_URL = "${safeUrl}"
 DEFAULT_TOKEN = "${safeTok}"
 DEFAULT_FBDEV = "${defaultFb}"
 DEFAULT_LITE_MODE = ${defaultLite}
+DEFAULT_FB_SWAP_XY = ${defaultSwapXy}
+DEFAULT_FB_INVERT_X = ${defaultInvertX}
+DEFAULT_FB_INVERT_Y = ${defaultInvertY}
 
 COLOR_PALETTE = {
     "rose": {"bg": "#be123c", "active": "#e11d48", "border": "#fda4af", "fg": "#ffffff"},
@@ -104,9 +170,9 @@ def load_config():
         "token": os.environ.get("ZSME_ALARM_TOKEN", "").strip() or DEFAULT_TOKEN,
         "sourceName": os.environ.get("ZSME_PANEL_NAME", "").strip() or "Panel Dotykowy RPi",
         "fbdev": os.environ.get("ZSME_FBDEV", "").strip() or DEFAULT_FBDEV,
-        "fbSwapXy": os.environ.get("ZSME_FB_SWAP_XY", "") == "1",
-        "fbInvertX": os.environ.get("ZSME_FB_INVERT_X", "") == "1",
-        "fbInvertY": os.environ.get("ZSME_FB_INVERT_Y", "") == "1",
+        "fbSwapXy": (os.environ.get("ZSME_FB_SWAP_XY", "") == "1") if "ZSME_FB_SWAP_XY" in os.environ else DEFAULT_FB_SWAP_XY,
+        "fbInvertX": (os.environ.get("ZSME_FB_INVERT_X", "") == "1") if "ZSME_FB_INVERT_X" in os.environ else DEFAULT_FB_INVERT_X,
+        "fbInvertY": (os.environ.get("ZSME_FB_INVERT_Y", "") == "1") if "ZSME_FB_INVERT_Y" in os.environ else DEFAULT_FB_INVERT_Y,
         "liteMode": os.environ.get("ZSME_LITE_MODE", "") == "1" or DEFAULT_LITE_MODE,
     }
     if os.path.exists(CONFIG_PATH):
@@ -1010,6 +1076,452 @@ if __name__ == "__main__":
 `;
 }
 
+export function buildLcd35DriverScript(options?: {
+  defaultRotate?: RpiLcd35Rotation;
+  defaultMode?: 'install' | 'rotate' | 'hdmi';
+}): string {
+  const defaultRotate = normalizeLcd35Rotation(options?.defaultRotate);
+  const defaultMode =
+    options?.defaultMode === 'hdmi' || options?.defaultMode === 'rotate'
+      ? options.defaultMode
+      : 'install';
+
+  return `#!/usr/bin/env bash
+set -euo pipefail
+
+# Sterownik ekranu LCD35-show (3.5" SPI TFT 480x320, ILI9486 + ADS7846/XPT2046)
+# Kompatybilny z Raspberry Pi 1 B+ / 2 / 3 / 4 (Debian 11/12/13, RPi OS Bullseye/Bookworm/Trixie)
+# Uzycie:
+#   sudo bash install_lcd35_show.sh                # instalacja z domyslna orientacja (${defaultRotate} st.)
+#   sudo bash install_lcd35_show.sh install 270    # instalacja z obrotem 0 / 90 / 180 / 270
+#   sudo bash install_lcd35_show.sh 180            # zmiana obrotu ekranu i dotyku
+#   sudo bash install_lcd35_show.sh rotate 90      # zmiana obrotu ekranu i dotyku
+#   sudo bash install_lcd35_show.sh hdmi           # przywrocenie wyjscia HDMI (odpowiednik LCD-hdmi)
+
+ARG1="\${1:-${defaultMode}}"
+ARG2="\${2:-}"
+
+MODE="install"
+ROTATE="${defaultRotate}"
+case "$ARG1" in
+  0|90|180|270)
+    MODE="rotate"
+    ROTATE="$ARG1"
+    ;;
+  install|setup)
+    MODE="install"
+    [ -n "$ARG2" ] && ROTATE="$ARG2"
+    ;;
+  rotate)
+    MODE="rotate"
+    [ -n "$ARG2" ] && ROTATE="$ARG2"
+    ;;
+  hdmi|uninstall|restore)
+    MODE="hdmi"
+    ;;
+  --help|-h|help)
+    echo "Uzycie: sudo bash $0 [install [0|90|180|270] | rotate <0|90|180|270> | 0|90|180|270 | hdmi]"
+    exit 0
+    ;;
+  *)
+    echo "Nieznany argument: $ARG1 (dozwolone: install, rotate, 0, 90, 180, 270, hdmi)"
+    exit 1
+    ;;
+esac
+
+case "$ROTATE" in
+  0|90|180|270) ;;
+  *)
+    echo "Nieprawidlowy kat obrotu: $ROTATE (dozwolone: 0, 90, 180, 270)"
+    exit 1
+    ;;
+esac
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "Uruchom ten skrypt z uprawnieniami root: sudo bash $0"
+  exit 1
+fi
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "Brak python3 — instaluje..."
+  apt-get update && apt-get install -y --no-install-recommends python3
+fi
+
+# Wykryj katalog boot (/boot/firmware na Bookworm/Trixie lub /boot na starszych)
+if [ -f /boot/firmware/config.txt ]; then
+  BOOT_DIR="/boot/firmware"
+elif [ -f /boot/config.txt ]; then
+  BOOT_DIR="/boot"
+else
+  echo "BLAD: Nie znaleziono /boot/firmware/config.txt ani /boot/config.txt."
+  exit 1
+fi
+
+CONFIG_TXT="$BOOT_DIR/config.txt"
+CMDLINE_TXT="$BOOT_DIR/cmdline.txt"
+OVERLAYS_DIR="$BOOT_DIR/overlays"
+STATE_FILE="/etc/zsme-lcd35.conf"
+CAL_FILE="/etc/X11/xorg.conf.d/99-calibration.conf"
+FBDEV_CONF="/etc/X11/xorg.conf.d/99-zsme-fbdev.conf"
+APP_CONFIG="/opt/zsme-alarm-panel/config.json"
+
+mkdir -p "$OVERLAYS_DIR" /etc/X11 /etc/X11/xorg.conf.d
+
+# Jednorazowa kopia zapasowa oryginalnych plikow boot
+if [ ! -f "$CONFIG_TXT.zsme-bak" ]; then
+  cp -a "$CONFIG_TXT" "$CONFIG_TXT.zsme-bak"
+fi
+if [ -f "$CMDLINE_TXT" ] && [ ! -f "$CMDLINE_TXT.zsme-bak" ]; then
+  cp -a "$CMDLINE_TXT" "$CMDLINE_TXT.zsme-bak"
+fi
+
+# Funkcja do wyznaczania parametrow dotyku dla danego kata obrotu LCD35-show
+case "$ROTATE" in
+  0)
+    TOUCH_MATRIX="1 0 0 0 1 0 0 0 1"
+    FB_SWAP_XY="false"
+    FB_INVERT_X="false"
+    FB_INVERT_Y="false"
+    ;;
+  180)
+    TOUCH_MATRIX="-1 0 1 0 -1 1 0 0 1"
+    FB_SWAP_XY="false"
+    FB_INVERT_X="true"
+    FB_INVERT_Y="true"
+    ;;
+  270)
+    TOUCH_MATRIX="0 1 0 -1 0 1 0 0 1"
+    FB_SWAP_XY="true"
+    FB_INVERT_X="false"
+    FB_INVERT_Y="true"
+    ;;
+  90|*)
+    TOUCH_MATRIX="0 -1 1 1 0 0 0 0 1"
+    FB_SWAP_XY="true"
+    FB_INVERT_X="true"
+    FB_INVERT_Y="false"
+    ;;
+esac
+
+if [ "$MODE" = "hdmi" ]; then
+  echo "=== [LCD35-show] Przywracanie wyjscia HDMI (dezaktywacja sterownika GPIO TFT) ==="
+  python3 - "$CONFIG_TXT" "$CMDLINE_TXT" "$APP_CONFIG" <<'PYRESTORE'
+import json
+import os
+import re
+import sys
+
+cfg_path, cmd_path, app_cfg_path = sys.argv[1:4]
+START = "# >>> ZSME LCD35-show START"
+END = "# <<< ZSME LCD35-show END"
+
+with open(cfg_path, "r", encoding="utf-8", errors="ignore") as f:
+    lines = f.read().splitlines()
+
+out = []
+skip = False
+for line in lines:
+    if line.strip() == START:
+        skip = True
+        continue
+    if line.strip() == END:
+        skip = False
+        continue
+    if skip:
+        continue
+    if line.startswith("# zsme-lcd35-disabled:"):
+        out.append(line[len("# zsme-lcd35-disabled:"):].lstrip())
+    else:
+        out.append(line)
+
+new_cfg = "\\n".join(out) + "\\n"
+with open(cfg_path, "w", encoding="utf-8") as f:
+    f.write(new_cfg)
+
+if os.path.exists(cmd_path):
+    with open(cmd_path, "r", encoding="utf-8", errors="ignore") as f:
+        cmd = " ".join(f.read().split())
+    cmd = re.sub(r"\\s*fbcon=map:10\\b", "", cmd)
+    cmd = re.sub(r"\\s*fbcon=font:ProFont6x11\\b", "", cmd)
+    cmd = " ".join(cmd.split())
+    with open(cmd_path, "w", encoding="utf-8") as f:
+        f.write(cmd + "\\n")
+
+if os.path.exists(app_cfg_path):
+    try:
+        with open(app_cfg_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        data["fbdev"] = "/dev/fb0"
+        data["displayTarget"] = "hdmi_fb0"
+        data["fbSwapXy"] = False
+        data["fbInvertX"] = False
+        data["fbInvertY"] = False
+        with open(app_cfg_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.write("\\n")
+    except Exception:
+        pass
+PYRESTORE
+
+  rm -f "$FBDEV_CONF" "$STATE_FILE"
+  for fbt in /usr/share/X11/xorg.conf.d/99-fbturbo.conf.zsme-bak /etc/X11/xorg.conf.d/99-fbturbo.conf.zsme-bak; do
+    if [ -f "$fbt" ]; then
+      mv "$fbt" "\${fbt%.zsme-bak}" || true
+    fi
+  done
+  if [ -f "$CAL_FILE.zsme-bak" ]; then
+    mv "$CAL_FILE.zsme-bak" "$CAL_FILE" || true
+  elif [ -f "$CAL_FILE" ] && grep -q "ZSME LCD35-show" "$CAL_FILE" 2>/dev/null; then
+    rm -f "$CAL_FILE"
+  fi
+  echo "Przywrocono konfiguracje HDMI. Wykonaj restart: sudo reboot"
+  exit 0
+fi
+
+echo "=== [LCD35-show] Konfiguracja sterownika 3.5\\" SPI TFT (tryb=$MODE, obrot=\${ROTATE} st.) ==="
+echo "Katalog boot: $BOOT_DIR"
+
+# Wybor / pobranie nakladki Device Tree (tft35a -> waveshare35a -> piscreen)
+OVERLAY_NAME=""
+OVERLAY_LINE=""
+
+if [ -f "$OVERLAYS_DIR/tft35a.dtbo" ]; then
+  OVERLAY_NAME="tft35a"
+  OVERLAY_LINE="dtoverlay=tft35a:rotate=$ROTATE"
+  echo "Znaleziono lokalna nakladke: $OVERLAYS_DIR/tft35a.dtbo"
+elif command -v curl >/dev/null 2>&1; then
+  TMP_DTB="$(mktemp)"
+  echo "Proba pobrania nakladki tft35a.dtbo z repozytorium goodtft/LCD-show..."
+  if curl -fsSL --max-time 15 "https://raw.githubusercontent.com/goodtft/LCD-show/master/usr/tft35a-overlay.dtb" -o "$TMP_DTB" 2>/dev/null; then
+    if python3 - "$TMP_DTB" <<'PYCHK'
+import os, sys
+p = sys.argv[1]
+if os.path.getsize(p) < 1000:
+    sys.exit(1)
+with open(p, "rb") as f:
+    magic = f.read(4)
+sys.exit(0 if magic == b"\\xd0\\x0d\\xfe\\xed" else 1)
+PYCHK
+    then
+      install -m 644 "$TMP_DTB" "$OVERLAYS_DIR/tft35a.dtbo"
+      OVERLAY_NAME="tft35a"
+      OVERLAY_LINE="dtoverlay=tft35a:rotate=$ROTATE"
+      echo "Zainstalowano zweryfikowana nakladke: $OVERLAYS_DIR/tft35a.dtbo"
+    else
+      echo "UWAGA: Pobrany plik tft35a-overlay.dtb nie ma poprawnego naglowka FDT — pomijam."
+    fi
+  else
+    echo "UWAGA: Brak polaczenia z GitHub (tryb offline) — sprawdzam nakladki lokalne."
+  fi
+  rm -f "$TMP_DTB"
+fi
+
+if [ -z "$OVERLAY_LINE" ]; then
+  if [ -f "$OVERLAYS_DIR/waveshare35a.dtbo" ]; then
+    OVERLAY_NAME="waveshare35a"
+    OVERLAY_LINE="dtoverlay=waveshare35a:rotate=$ROTATE"
+    echo "Uzywam lokalnej nakladki: waveshare35a.dtbo"
+  elif [ -f "$OVERLAYS_DIR/piscreen.dtbo" ]; then
+    OVERLAY_NAME="piscreen"
+    OVERLAY_LINE="dtoverlay=piscreen,speed=16000000,rotate=$ROTATE"
+    echo "Uzywam wbudowanej nakladki jadra: piscreen.dtbo (ILI9486 + ADS7846)"
+  else
+    OVERLAY_NAME="tft35a"
+    OVERLAY_LINE="dtoverlay=tft35a:rotate=$ROTATE"
+    echo "UWAGA: Nie znaleziono pliku tft35a.dtbo, waveshare35a.dtbo ani piscreen.dtbo w $OVERLAYS_DIR."
+    echo "       Skopiuj recznie plik tft35a.dtbo do $OVERLAYS_DIR/ i uruchom: sudo reboot"
+  fi
+fi
+
+# Atomowa, idempotentna aktualizacja config.txt i cmdline.txt
+PREV_CFG_HASH="$(sha256sum "$CONFIG_TXT" | awk '{print $1}')"
+PREV_CMD_HASH=""
+[ -f "$CMDLINE_TXT" ] && PREV_CMD_HASH="$(sha256sum "$CMDLINE_TXT" | awk '{print $1}')"
+
+python3 - "$CONFIG_TXT" "$CMDLINE_TXT" "$OVERLAY_LINE" "$APP_CONFIG" "$ROTATE" "$FB_SWAP_XY" "$FB_INVERT_X" "$FB_INVERT_Y" <<'PYAPPLY'
+import json
+import os
+import re
+import sys
+
+cfg_path, cmd_path, overlay_line, app_cfg_path, rotate_s, swap_s, invx_s, invy_s = sys.argv[1:9]
+START = "# >>> ZSME LCD35-show START"
+END = "# <<< ZSME LCD35-show END"
+
+with open(cfg_path, "r", encoding="utf-8", errors="ignore") as f:
+    raw_lines = f.read().splitlines()
+
+out = []
+skip = False
+for line in raw_lines:
+    s = line.strip()
+    if s == START:
+        skip = True
+        continue
+    if s == END:
+        skip = False
+        continue
+    if skip:
+        continue
+    # Wyłącz konflikujace KMS/FKMS i reczne duplikaty tft35a/waveshare35a/piscreen
+    if re.match(r"^dtoverlay\\s*=\\s*vc4-(f)?kms-v3d", s):
+        out.append("# zsme-lcd35-disabled: " + line)
+    elif re.match(r"^max_framebuffers\\s*=", s):
+        out.append("# zsme-lcd35-disabled: " + line)
+    elif re.match(r"^dtoverlay\\s*=\\s*(tft35a|waveshare35a|piscreen)\\b", s):
+        continue
+    elif re.match(r"^#?\\s*dtparam\\s*=\\s*spi\\s*=", s):
+        continue
+    else:
+        out.append(line)
+
+block = [
+    "",
+    START,
+    "[all]",
+    "dtparam=spi=on",
+    "hdmi_force_hotplug=1",
+    "hdmi_group=2",
+    "hdmi_mode=1",
+    "hdmi_mode=87",
+    "hdmi_cvt 480 320 60 6 0 0 0",
+    "hdmi_drive=2",
+    overlay_line,
+    END,
+]
+
+new_cfg = "\\n".join(out).rstrip("\\n") + "\\n" + "\\n".join(block) + "\\n"
+with open(cfg_path, "w", encoding="utf-8") as f:
+    f.write(new_cfg)
+
+if os.path.exists(cmd_path):
+    with open(cmd_path, "r", encoding="utf-8", errors="ignore") as f:
+        cmd = " ".join(f.read().split())
+    if "fbcon=map:10" not in cmd:
+        cmd = cmd + " fbcon=map:10"
+    if "fbcon=font:ProFont6x11" not in cmd:
+        cmd = cmd + " fbcon=font:ProFont6x11"
+    with open(cmd_path, "w", encoding="utf-8") as f:
+        f.write(cmd.strip() + "\\n")
+
+if os.path.exists(app_cfg_path):
+    try:
+        with open(app_cfg_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        data["fbdev"] = "/dev/fb1"
+        data["displayTarget"] = "lcd35_show"
+        data["lcd35Rotation"] = int(rotate_s)
+        data["fbSwapXy"] = (swap_s == "true")
+        data["fbInvertX"] = (invx_s == "true")
+        data["fbInvertY"] = (invy_s == "true")
+        with open(app_cfg_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.write("\\n")
+    except Exception as exc:
+        print(f"UWAGA: Nie udalo sie zaktualizowac {app_cfg_path}: {exc}", file=sys.stderr)
+PYAPPLY
+
+NEW_CFG_HASH="$(sha256sum "$CONFIG_TXT" | awk '{print $1}')"
+NEW_CMD_HASH=""
+[ -f "$CMDLINE_TXT" ] && NEW_CMD_HASH="$(sha256sum "$CMDLINE_TXT" | awk '{print $1}')"
+
+# Zapis kalibracji dotyku ADS7846 / XPT2046 dla Xorg (dziala zarowno z evdev jak i libinput)
+if [ -f "$CAL_FILE" ] && [ ! -f "$CAL_FILE.zsme-bak" ] && ! grep -q "ZSME LCD35-show" "$CAL_FILE" 2>/dev/null; then
+  cp -a "$CAL_FILE" "$CAL_FILE.zsme-bak"
+fi
+
+{
+  printf '# ZSME LCD35-show (%s st.)\\n' "$ROTATE"
+  printf 'Section "InputClass"\\n'
+  printf '    Identifier "calibration"\\n'
+  printf '    MatchProduct "ADS7846 Touchscreen"\\n'
+  printf '    MatchIsTouchscreen "on"\\n'
+  printf '    Option "TransformationMatrix" "%s"\\n' "$TOUCH_MATRIX"
+  printf 'EndSection\\n'
+} > "$CAL_FILE"
+
+# Konfiguracja X11 fbdev na /dev/fb1 (LCD35-show)
+for fbt in /usr/share/X11/xorg.conf.d/99-fbturbo.conf /etc/X11/xorg.conf.d/99-fbturbo.conf; do
+  if [ -f "$fbt" ]; then
+    mv "$fbt" "$fbt.zsme-bak" || true
+  fi
+done
+
+cat > /etc/X11/Xwrapper.config <<'XWEOF'
+allowed_users=anybody
+needs_root_rights=yes
+XWEOF
+
+cat > "$FBDEV_CONF" <<'XORGEOF'
+Section "Device"
+    Identifier "ZSME LCD35-show TFT"
+    Driver "fbdev"
+    Option "fbdev" "/dev/fb1"
+EndSection
+
+Section "Monitor"
+    Identifier "ZSME LCD35 Monitor"
+EndSection
+
+Section "Screen"
+    Identifier "ZSME LCD35 Screen"
+    Device "ZSME LCD35-show TFT"
+    Monitor "ZSME LCD35 Monitor"
+EndSection
+
+Section "ServerLayout"
+    Identifier "ZSME Layout"
+    Screen 0 "ZSME LCD35 Screen" 0 0
+EndSection
+
+Section "ServerFlags"
+    Option "AutoAddGPU" "off"
+EndSection
+XORGEOF
+
+{
+  printf 'LCD35_OVERLAY=%q\\n' "$OVERLAY_NAME"
+  printf 'LCD35_ROTATE=%q\\n' "$ROTATE"
+  printf 'LCD35_TOUCH_MATRIX=%q\\n' "$TOUCH_MATRIX"
+  printf 'LCD35_FB_SWAP_XY=%q\\n' "$FB_SWAP_XY"
+  printf 'LCD35_FB_INVERT_X=%q\\n' "$FB_INVERT_X"
+  printf 'LCD35_FB_INVERT_Y=%q\\n' "$FB_INVERT_Y"
+} > "$STATE_FILE"
+
+if [ "$MODE" = "install" ] && [ -z "\${ZSME_SKIP_LCD35_APT:-}" ]; then
+  if command -v apt-get >/dev/null 2>&1; then
+    if ! dpkg -s xserver-xorg-video-fbdev >/dev/null 2>&1 || ! dpkg -s xserver-xorg-input-evdev >/dev/null 2>&1; then
+      echo "Instalacja pakietow X11 fbdev/evdev dla LCD35-show..."
+      apt-get update && apt-get install -y --no-install-recommends xserver-xorg-video-fbdev xserver-xorg-input-evdev || true
+    fi
+  fi
+fi
+
+# Wlasna komenda systemowa do pozniejszej zmiany obrotu lub powrotu na HDMI
+if [ "$0" != "/usr/local/bin/zsme-lcd35-show" ] && [ -f "$0" ]; then
+  cp -f "$0" /usr/local/bin/zsme-lcd35-show || true
+  chmod +x /usr/local/bin/zsme-lcd35-show || true
+fi
+
+echo ""
+echo "Zakonczono konfiguracje sterownika LCD35-show!"
+echo " - Nakladka: $OVERLAY_LINE"
+echo " - Dotyk (TransformationMatrix): $TOUCH_MATRIX"
+echo " - Framebuffer X11: /dev/fb1 ($FBDEV_CONF)"
+echo " - Zmiana obrotu w przyszlosci: sudo zsme-lcd35-show 0|90|180|270"
+echo " - Powrot na HDMI:               sudo zsme-lcd35-show hdmi"
+
+if [ "$PREV_CFG_HASH" != "$NEW_CFG_HASH" ] || [ "$PREV_CMD_HASH" != "$NEW_CMD_HASH" ]; then
+  echo ""
+  echo "WAZNE: Zmieniono pliki startowe ($CONFIG_TXT / $CMDLINE_TXT)."
+  echo "       Aby uruchomic sterownik LCD35-show, wykonaj teraz: sudo reboot"
+elif systemctl is-active --quiet zsme-alarm-kiosk.service 2>/dev/null; then
+  echo "Restartuje usluge zsme-alarm-kiosk.service..."
+  systemctl restart zsme-alarm-kiosk.service || true
+fi
+`;
+}
+
 export function buildRpiInstallScript(
   defaultControllerUrl: string,
   defaultToken: string,
@@ -1018,6 +1530,7 @@ export function buildRpiInstallScript(
   const safeUrl = (defaultControllerUrl || 'http://192.168.1.10:3000').replace(/'/g, "'\\''");
   const safeTok = (defaultToken || '').replace(/'/g, "'\\''");
   const displayTarget = options?.displayTarget || 'auto';
+  const lcd35Rotation = normalizeLcd35Rotation(options?.lcd35Rotation);
   const renderBackend = options?.renderBackend || 'x11';
   const hardwareModel = options?.hardwareModel || 'auto';
 
@@ -1025,7 +1538,7 @@ export function buildRpiInstallScript(
 set -euo pipefail
 
 # Instalator panelu alarmowego ZSMEBellController dla Raspberry Pi 1 B+ / 2 / 3 / 4 (Debian / RPi OS)
-# Obsluguje wyswietlacze HDMI/DSI (/dev/fb0) oraz GPIO/SPI TFT (/dev/fb1)
+# Obsluguje wyswietlacze HDMI/DSI (/dev/fb0), GPIO/SPI TFT (/dev/fb1) oraz sterownik LCD35-show
 # Zawiera specjalny lekki profil dla Raspberry Pi 1 Model B+ (armv6l, 512 MB RAM, bez Openbox)
 # Uruchom jako root lub z sudo: sudo bash install_rpi_alarm.sh
 
@@ -1033,9 +1546,10 @@ APP_DIR="/opt/zsme-alarm-panel"
 CONTROLLER_URL="\${1:-${safeUrl}}"
 ALARM_TOKEN="\${2:-${safeTok}}"
 PANEL_NAME="\${3:-Panel Dotykowy RPi}"
-DISPLAY_TARGET="\${4:-${displayTarget}}"   # auto | gpio_fb1 | hdmi_fb0
+DISPLAY_TARGET="\${4:-${displayTarget}}"   # auto | gpio_fb1 | hdmi_fb0 | lcd35_show
 RENDER_BACKEND="\${5:-${renderBackend}}"   # x11 | fbdev
 HARDWARE_MODEL="\${6:-${hardwareModel}}"   # auto | rpi1_bplus | rpi2_plus
+LCD35_ROTATE="\${7:-${lcd35Rotation}}"     # 0 | 90 | 180 | 270
 KIOSK_USER="\${SUDO_USER:-pi}"
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -1077,7 +1591,23 @@ echo "Uzytkownik kiosku: $KIOSK_USER:$KIOSK_GROUP (HOME=$USER_HOME)"
 
 echo "=== [1/5] Wykrywanie wyswietlacza Raspberry Pi (HDMI vs GPIO SPI /dev/fb1) ==="
 FB_DEV="/dev/fb0"
-if [ "$DISPLAY_TARGET" = "gpio_fb1" ]; then
+FB_SWAP_XY="false"
+FB_INVERT_X="false"
+FB_INVERT_Y="false"
+case "$LCD35_ROTATE" in
+  0|90|180|270) ;;
+  *) LCD35_ROTATE="90" ;;
+esac
+
+if [ "$DISPLAY_TARGET" = "lcd35_show" ]; then
+  FB_DEV="/dev/fb1"
+  case "$LCD35_ROTATE" in
+    0)   FB_SWAP_XY="false"; FB_INVERT_X="false"; FB_INVERT_Y="false" ;;
+    180) FB_SWAP_XY="false"; FB_INVERT_X="true";  FB_INVERT_Y="true"  ;;
+    270) FB_SWAP_XY="true";  FB_INVERT_X="false"; FB_INVERT_Y="true"  ;;
+    *)   FB_SWAP_XY="true";  FB_INVERT_X="true";  FB_INVERT_Y="false" ;;
+  esac
+elif [ "$DISPLAY_TARGET" = "gpio_fb1" ]; then
   if [ -e /dev/fb1 ]; then
     FB_DEV="/dev/fb1"
   elif grep -qiE 'ili|fbtft|piscreen|waveshare|tft' /sys/class/graphics/fb0/name 2>/dev/null; then
@@ -1133,7 +1663,11 @@ cat > "$APP_DIR/config.json" <<EOF
   "displayTarget": "$DISPLAY_TARGET",
   "renderBackend": "$RENDER_BACKEND",
   "hardwareModel": "$HARDWARE_MODEL",
-  "liteMode": $LITE_MODE
+  "liteMode": $LITE_MODE,
+  "lcd35Rotation": $LCD35_ROTATE,
+  "fbSwapXy": $FB_SWAP_XY,
+  "fbInvertX": $FB_INVERT_X,
+  "fbInvertY": $FB_INVERT_Y
 }
 EOF
 chmod 640 "$APP_DIR/config.json"
@@ -1240,7 +1774,21 @@ allowed_users=anybody
 needs_root_rights=yes
 XWEOF
 
-if [ "$FB_DEV" = "/dev/fb1" ]; then
+# Zainstaluj narzedzie sterownika LCD35-show (zawsze dostepne jako sudo zsme-lcd35-show)
+cat > /usr/local/bin/zsme-lcd35-show <<'LCD35EOF'
+${buildLcd35DriverScript({ defaultRotate: lcd35Rotation })}
+LCD35EOF
+chmod +x /usr/local/bin/zsme-lcd35-show
+
+LCD35_REBOOT_NEEDED="0"
+if [ "$DISPLAY_TARGET" = "lcd35_show" ]; then
+  echo "Stosowanie sterownika LCD35-show (obrot=\${LCD35_ROTATE} st.)..."
+  LCD35_OUT="$(ZSME_SKIP_LCD35_APT=1 /usr/local/bin/zsme-lcd35-show install "$LCD35_ROTATE" 2>&1 || true)"
+  echo "$LCD35_OUT"
+  if echo "$LCD35_OUT" | grep -q "sudo reboot"; then
+    LCD35_REBOOT_NEEDED="1"
+  fi
+elif [ "$FB_DEV" = "/dev/fb1" ]; then
   # Przekieruj X11 na ekran GPIO (/dev/fb1) zamiast pustego portu HDMI (/dev/fb0)
   for fbt in /usr/share/X11/xorg.conf.d/99-fbturbo.conf /etc/X11/xorg.conf.d/99-fbturbo.conf; do
     if [ -f "$fbt" ]; then
@@ -1372,6 +1920,15 @@ echo ""
 echo "Test Python3 + Tkinter:"
 python3 -c "import tkinter; print('TK_OK, version=', tkinter.TkVersion)" 2>&1 || true
 echo ""
+echo "Stan sterownika LCD35-show:"
+if [ -f /etc/zsme-lcd35.conf ]; then
+  cat /etc/zsme-lcd35.conf
+else
+  echo "Nie skonfigurowano przez zsme-lcd35-show"
+fi
+echo "Aktywne nakladki LCD w config.txt:"
+grep -iE 'dtoverlay=(tft35a|waveshare35a|piscreen|vc4-)' /boot/firmware/config.txt /boot/config.txt 2>/dev/null || echo "Brak wpisow"
+echo ""
 echo "Aktywne procesy X11 / panelu:"
 ps aux | grep -E 'Xorg|xinit|openbox|zsme|rpi_alarm' | grep -v grep || echo "Brak uruchomionych procesow!"
 echo ""
@@ -1390,17 +1947,22 @@ DIAGEOF
 chmod +x /usr/local/bin/zsme-alarm-diagnose
 
 systemctl daemon-reload
-if systemctl is-active --quiet zsme-alarm-kiosk.service 2>/dev/null; then
+if systemctl is-active --quiet zsme-alarm-kiosk.service 2>/dev/null && [ "$LCD35_REBOOT_NEEDED" != "1" ]; then
   echo "Restartuje aktywna usluge zsme-alarm-kiosk.service..."
   systemctl restart zsme-alarm-kiosk.service || true
 fi
 echo ""
-echo "Instalacja zakonczona pomyslnie! (framebuffer=$FB_DEV, backend=$RENDER_BACKEND, user=$KIOSK_USER, home=$USER_HOME)"
+echo "Instalacja zakonczona pomyslnie! (framebuffer=$FB_DEV, display=$DISPLAY_TARGET, rotate=\${LCD35_ROTATE}, backend=$RENDER_BACKEND, user=$KIOSK_USER, home=$USER_HOME)"
 if systemctl is-active --quiet lightdm 2>/dev/null && [ "$RENDER_BACKEND" = "x11" ]; then
   echo "UWAGA: Wykryto aktywny LightDM na :0. Jesli uzywasz czystego kiosku bez pulpitu, wylacz go:"
   echo "  sudo systemctl disable --now lightdm"
 fi
 echo " - Wlacz i uruchom kiosk teraz: sudo systemctl enable --now zsme-alarm-kiosk.service"
+echo " - Sterownik / obrot LCD35-show: sudo zsme-lcd35-show 0|90|180|270  (lub hdmi)"
 echo " - Diagnostyka / log panelu:     sudo zsme-alarm-diagnose"
+if [ "$LCD35_REBOOT_NEEDED" = "1" ]; then
+  echo ""
+  echo "WAZNE: Sterownik LCD35-show zaktualizowal pliki startowe — wykonaj restart: sudo reboot"
+fi
 `;
 }

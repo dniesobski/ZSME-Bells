@@ -27,6 +27,7 @@ import {
   AppConfig,
   RpiDisplayTarget,
   RpiHardwareModel,
+  RpiLcd35Rotation,
   RpiRenderBackend,
   SoundTrack,
   SystemStatus,
@@ -34,7 +35,12 @@ import {
 import { DEFAULT_ALARM_CONFIG } from '../data/defaultConfig';
 import { bellPlayer } from '../utils/audioPlayer';
 import { apiFetch } from '../utils/apiClient';
-import { buildRpiInstallScript, buildRpiPythonApp } from '../utils/rpiAlarmScripts';
+import {
+  buildLcd35DriverScript,
+  buildRpiInstallScript,
+  buildRpiPythonApp,
+  normalizeLcd35Rotation,
+} from '../utils/rpiAlarmScripts';
 
 interface AlarmsViewProps {
   config: AppConfig;
@@ -101,6 +107,7 @@ function normalizeClientAlarmConfig(raw?: AlarmSystemConfig): AlarmSystemConfig 
     pauseSchoolBellsDuringAlarm:
       typeof src.pauseSchoolBellsDuringAlarm === 'boolean' ? src.pauseSchoolBellsDuringAlarm : true,
     rpiDisplayTarget: src.rpiDisplayTarget || 'auto',
+    rpiLcd35Rotation: normalizeLcd35Rotation(src.rpiLcd35Rotation),
     rpiRenderBackend: src.rpiRenderBackend || 'x11',
     rpiHardwareModel: src.rpiHardwareModel || 'auto',
     buttons,
@@ -155,10 +162,11 @@ export const AlarmsView: React.FC<AlarmsViewProps> = ({
   const scriptOptions = useMemo(
     () => ({
       displayTarget: draft.rpiDisplayTarget || 'auto',
+      lcd35Rotation: normalizeLcd35Rotation(draft.rpiLcd35Rotation),
       renderBackend: draft.rpiRenderBackend || 'x11',
       hardwareModel: draft.rpiHardwareModel || 'auto',
     }),
-    [draft.rpiDisplayTarget, draft.rpiRenderBackend, draft.rpiHardwareModel]
+    [draft.rpiDisplayTarget, draft.rpiLcd35Rotation, draft.rpiRenderBackend, draft.rpiHardwareModel]
   );
 
   const pythonScriptContent = useMemo(
@@ -171,22 +179,45 @@ export const AlarmsView: React.FC<AlarmsViewProps> = ({
     [effectiveControllerUrl, draft.rpiApiKey, scriptOptions]
   );
 
+  const lcd35ScriptContent = useMemo(
+    () =>
+      buildLcd35DriverScript({
+        defaultRotate: scriptOptions.lcd35Rotation,
+        defaultMode: 'install',
+      }),
+    [scriptOptions.lcd35Rotation]
+  );
+
   const scriptQuery = useMemo(() => {
     const params = new URLSearchParams();
     if (draft.rpiApiKey) params.set('token', draft.rpiApiKey);
     params.set('display', draft.rpiDisplayTarget || 'auto');
+    params.set('rotate', String(normalizeLcd35Rotation(draft.rpiLcd35Rotation)));
     params.set('backend', draft.rpiRenderBackend || 'x11');
     params.set('model', draft.rpiHardwareModel || 'auto');
     return params.toString();
-  }, [draft.rpiApiKey, draft.rpiDisplayTarget, draft.rpiRenderBackend, draft.rpiHardwareModel]);
+  }, [
+    draft.rpiApiKey,
+    draft.rpiDisplayTarget,
+    draft.rpiLcd35Rotation,
+    draft.rpiRenderBackend,
+    draft.rpiHardwareModel,
+  ]);
 
   const installScriptUrl = `${effectiveControllerUrl}/api/alarm-panel/scripts/install_rpi_alarm.sh?${scriptQuery}`;
   const pythonScriptUrl = `${effectiveControllerUrl}/api/alarm-panel/scripts/rpi_alarm_panel.py?${scriptQuery}`;
+  const lcd35ScriptUrl = `${effectiveControllerUrl}/api/alarm-panel/scripts/install_lcd35_show.sh?${scriptQuery}`;
 
   const curlInstallCommand = useMemo(
     () =>
       `curl -fsSL "${installScriptUrl}" -o install_rpi_alarm.sh && sudo bash install_rpi_alarm.sh`,
     [installScriptUrl]
+  );
+
+  const curlLcd35Command = useMemo(
+    () =>
+      `curl -fsSL "${lcd35ScriptUrl}" -o install_lcd35_show.sh && sudo bash install_lcd35_show.sh install ${scriptOptions.lcd35Rotation}`,
+    [lcd35ScriptUrl, scriptOptions.lcd35Rotation]
   );
 
   const curlPythonCommand = useMemo(
@@ -196,15 +227,21 @@ export const AlarmsView: React.FC<AlarmsViewProps> = ({
   );
 
   const terminalQuickCommands = useMemo(() => {
-    return `# Sposób 1 (zalecany): Pobierz i uruchom instalator bezpośrednio z kontrolera:
+    return `# Krok 1 (dla ekranów LCD35-show 3.5" SPI TFT — instalacja/kalibracja sterownika):
+${curlLcd35Command}
+
+# Krok 2 (zalecany): Pobierz i uruchom instalator panelu bezpośrednio z kontrolera:
 ${curlInstallCommand}
 
 # Aktualizacja samego pliku aplikacji rpi_alarm_panel.py (bez ponownej instalacji pakietów):
 ${curlPythonCommand}
 
-# Diagnostyka wykrytego ekranu GPIO / dotyku i logów:
+# Zmiana obrotu LCD35-show / powrót na HDMI:
+sudo zsme-lcd35-show 90    # lub 0 / 180 / 270 / hdmi
+
+# Diagnostyka wykrytego ekranu GPIO / LCD35-show / dotyku i logów:
 sudo zsme-alarm-diagnose`;
-  }, [curlInstallCommand, curlPythonCommand]);
+  }, [curlLcd35Command, curlInstallCommand, curlPythonCommand]);
 
   const chromiumKioskCommands = useMemo(() => {
     return `# Instalacja przeglądarki Chromium Kiosk na Raspberry Pi 2 (Debian / RPi OS)
@@ -976,11 +1013,12 @@ FRAMEBUFFER=/dev/fb1 DISPLAY=:0 chromium --kiosk --noerrdialogs --disable-infoba
                   className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-slate-200 focus:outline-none focus:border-amber-400"
                 >
                   <option value="auto">Automatycznie (/dev/fb1 dla GPIO lub /dev/fb0 dla HDMI/DSI)</option>
+                  <option value="lcd35_show">LCD35-show (3.5&quot; SPI TFT 480×320 — ILI9486 + XPT2046)</option>
                   <option value="gpio_fb1">Ekran GPIO / SPI TFT (/dev/fb1 — np. 3.5&quot; / 2.8&quot; XPT2046)</option>
                   <option value="hdmi_fb0">Port dedykowany HDMI / DSI (/dev/fb0)</option>
                 </select>
                 <p className="text-[11px] text-slate-400 mt-1.5">
-                  Ekrany podłączone do pinów GPIO tworzą osobny bufor <code className="text-amber-300">/dev/fb1</code>. Wybór opcji GPIO automatycznie przekieruje obraz na <code className="text-amber-300">/dev/fb1</code>.
+                  Tryb <strong>LCD35-show</strong> automatycznie konfiguruje <code className="text-amber-300">config.txt</code>, nakładkę <code className="text-amber-300">tft35a / waveshare35a / piscreen</code>, mapowanie konsoli <code className="text-slate-200">fbcon=map:10</code> oraz kalibrację dotyku <code className="text-slate-200">ADS7846</code>.
                 </p>
               </div>
 
@@ -1005,6 +1043,34 @@ FRAMEBUFFER=/dev/fb1 DISPLAY=:0 chromium --kiosk --noerrdialogs --disable-infoba
                   Jeśli mimo konfiguracji X11 ekran GPIO nie wyświetla okna (lub chcesz jeszcze mniej RAM na RPi 1 B+), przełącz na <strong>Bezpośredni Framebuffer</strong>.
                 </p>
               </div>
+
+              {draft.rpiDisplayTarget === 'lcd35_show' && (
+                <div className="lg:col-span-3 pt-3 border-t border-slate-800/80 grid grid-cols-1 lg:grid-cols-3 gap-4 items-center">
+                  <div>
+                    <label className="block font-semibold text-sky-300 mb-1.5">
+                      Orientacja ekranu LCD35-show (obrót obrazu i dotyku)
+                    </label>
+                    <select
+                      value={normalizeLcd35Rotation(draft.rpiLcd35Rotation)}
+                      onChange={(e) =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          rpiLcd35Rotation: normalizeLcd35Rotation(e.target.value) as RpiLcd35Rotation,
+                        }))
+                      }
+                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-sky-700/70 text-slate-200 focus:outline-none focus:border-sky-400"
+                    >
+                      <option value={90}>90° — Poziomo (domyślny dla LCD35-show)</option>
+                      <option value={270}>270° — Poziomo odwrócony (kabel u góry)</option>
+                      <option value={0}>0° — Pionowo (standardowy)</option>
+                      <option value={180}>180° — Pionowo odwrócony</option>
+                    </select>
+                  </div>
+                  <div className="lg:col-span-2 text-[11px] text-slate-300 leading-relaxed">
+                    Dobrana zostanie zgodna macierz <code className="text-sky-300">TransformationMatrix</code> w <code className="text-slate-200">99-calibration.conf</code> (dla X11 <code className="text-slate-200">evdev / libinput</code>) oraz orientacja osi dotyku (<code className="text-slate-200">fbSwapXy / fbInvertX / fbInvertY</code>) dla trybu bezpośredniego framebuffer. Po instalacji można obracać ekran poleceniem <code className="text-emerald-300">sudo zsme-lcd35-show 0|90|180|270</code> lub przywrócić HDMI przez <code className="text-emerald-300">sudo zsme-lcd35-show hdmi</code>.
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Direct Controller Download Links & One-Line Terminal Commands */}
@@ -1099,6 +1165,51 @@ FRAMEBUFFER=/dev/fb1 DISPLAY=:0 chromium --kiosk --noerrdialogs --disable-infoba
                   className="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 font-mono text-[11px] text-slate-300 focus:outline-none focus:border-amber-500"
                 />
               </div>
+              {/* install_lcd35_show.sh row */}
+              <div className="space-y-1.5 pt-2 border-t border-slate-800/80">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-mono font-semibold text-sky-300">
+                    install_lcd35_show.sh{' '}
+                    <span className="text-[10px] font-sans font-normal text-slate-400">
+                      (sterownik LCD35-show 3.5&quot; SPI TFT, obrót {scriptOptions.lcd35Rotation}°)
+                    </span>
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleCopyText('url_lcd35', lcd35ScriptUrl)}
+                      className="px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 flex items-center gap-1 cursor-pointer"
+                    >
+                      <Copy className="w-3 h-3" />
+                      <span>{copiedId === 'url_lcd35' ? 'Skopiowano link!' : 'Kopiuj link'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleCopyText('curl_lcd35', curlLcd35Command)}
+                      className="px-2.5 py-1 rounded-md bg-sky-700 hover:bg-sky-600 text-white font-semibold flex items-center gap-1 cursor-pointer"
+                    >
+                      <Terminal className="w-3 h-3" />
+                      <span>{copiedId === 'curl_lcd35' ? 'Skopiowano!' : 'Kopiuj polecenie curl'}</span>
+                    </button>
+                    <a
+                      href={lcd35ScriptUrl}
+                      download="install_lcd35_show.sh"
+                      className="px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-600 text-sky-300 flex items-center gap-1"
+                    >
+                      <Download className="w-3 h-3" />
+                      <span>Pobierz z serwera</span>
+                    </a>
+                  </div>
+                </div>
+                <input
+                  type="text"
+                  readOnly
+                  value={lcd35ScriptUrl}
+                  onFocus={(e) => e.currentTarget.select()}
+                  aria-label="Link do pobrania install_lcd35_show.sh"
+                  className="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 font-mono text-[11px] text-slate-300 focus:outline-none focus:border-sky-500"
+                />
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1106,6 +1217,14 @@ FRAMEBUFFER=/dev/fb1 DISPLAY=:0 chromium --kiosk --noerrdialogs --disable-infoba
                 Lekka natywna aplikacja <code className="text-amber-300">Python 3</code> — automatycznie skaluje układ 4 przycisków pod małe ekrany GPIO (<code className="text-slate-200">320x240</code>, <code className="text-slate-200">480x320</code>) oraz HDMI (<code className="text-slate-200">800x480+</code>).
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleDownloadFile('install_lcd35_show.sh', lcd35ScriptContent)}
+                  className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Pobierz LCD35-show .sh</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => handleDownloadFile('install_rpi_alarm.sh', installScriptContent)}

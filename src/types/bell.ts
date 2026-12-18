@@ -20,7 +20,8 @@ export type BellType =
 
 export type AlarmButtonId = 'alarm_1' | 'alarm_2' | 'alarm_3' | 'alarm_cancel';
 export type AlarmButtonColor = 'rose' | 'amber' | 'violet' | 'sky' | 'emerald';
-export type RpiDisplayTarget = 'auto' | 'gpio_fb1' | 'hdmi_fb0';
+export type RpiDisplayTarget = 'auto' | 'gpio_fb1' | 'hdmi_fb0' | 'lcd35_show';
+export type RpiLcd35Rotation = 0 | 90 | 180 | 270;
 export type RpiRenderBackend = 'x11' | 'fbdev';
 export type RpiHardwareModel = 'auto' | 'rpi1_bplus' | 'rpi2_plus';
 
@@ -47,6 +48,7 @@ export interface AlarmSystemConfig {
   showBannerOnTv: boolean;
   pauseSchoolBellsDuringAlarm: boolean;
   rpiDisplayTarget?: RpiDisplayTarget;
+  rpiLcd35Rotation?: RpiLcd35Rotation;
   rpiRenderBackend?: RpiRenderBackend;
   rpiHardwareModel?: RpiHardwareModel;
 }

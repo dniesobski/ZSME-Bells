@@ -15,6 +15,7 @@ export const DEFAULT_ALARM_CONFIG: AlarmSystemConfig = {
   showBannerOnTv: true,
   pauseSchoolBellsDuringAlarm: true,
   rpiDisplayTarget: 'auto',
+  rpiLcd35Rotation: 90,
   rpiRenderBackend: 'x11',
   rpiHardwareModel: 'auto',
   buttons: [
