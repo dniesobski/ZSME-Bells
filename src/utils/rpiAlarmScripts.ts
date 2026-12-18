@@ -1155,31 +1155,50 @@ if [ "$LITE_MODE" = "true" ]; then
 fi
 
 if [ "$RENDER_BACKEND" = "fbdev" ]; then
-  cat > /usr/local/bin/zsme-alarm-panel <<BINEOF
-#!/usr/bin/env bash
-exec python3 -u /opt/zsme-alarm-panel/rpi_alarm_panel.py --fbdev "$FB_DEV" $LITE_FLAG "\$@"
+  {
+    printf '#!/usr/bin/env bash\\n'
+    printf 'FB_DEV=%q\\n' "$FB_DEV"
+    printf 'LITE_FLAG=%q\\n' "$LITE_FLAG"
+    cat <<'BINEOF'
+if [ -n "$LITE_FLAG" ]; then
+  exec python3 -u /opt/zsme-alarm-panel/rpi_alarm_panel.py --fbdev "$FB_DEV" "$LITE_FLAG" "$@"
+else
+  exec python3 -u /opt/zsme-alarm-panel/rpi_alarm_panel.py --fbdev "$FB_DEV" "$@"
+fi
 BINEOF
+  } > /usr/local/bin/zsme-alarm-panel
 else
   if ! python3 -c "import tkinter" >/dev/null 2>&1; then
     echo "BLAD: Pakiet python3-tk nie dziala poprawnie. Ponawiam instalacje python3-tk..."
     apt-get install -y --reinstall python3-tk
   fi
-  cat > /usr/local/bin/zsme-alarm-panel <<BINEOF
-#!/usr/bin/env bash
-export FRAMEBUFFER="$FB_DEV"
+  {
+    printf '#!/usr/bin/env bash\\n'
+    printf 'export FRAMEBUFFER=%q\\n' "$FB_DEV"
+    printf 'LITE_FLAG=%q\\n' "$LITE_FLAG"
+    cat <<'BINEOF'
 export DISPLAY="\${DISPLAY:-:0}"
-exec python3 -u /opt/zsme-alarm-panel/rpi_alarm_panel.py $LITE_FLAG "\$@"
+if [ -n "$LITE_FLAG" ]; then
+  exec python3 -u /opt/zsme-alarm-panel/rpi_alarm_panel.py "$LITE_FLAG" "$@"
+else
+  exec python3 -u /opt/zsme-alarm-panel/rpi_alarm_panel.py "$@"
+fi
 BINEOF
+  } > /usr/local/bin/zsme-alarm-panel
 fi
 chmod +x /usr/local/bin/zsme-alarm-panel
 
-cat > /usr/local/bin/zsme-alarm-xsession <<XSEOF
-#!/usr/bin/env bash
+{
+  printf '#!/usr/bin/env bash\\n'
+  printf 'export FRAMEBUFFER=%q\\n' "$FB_DEV"
+  printf 'HARDWARE_MODEL=%q\\n' "$HARDWARE_MODEL"
+  printf 'LITE_MODE=%q\\n' "$LITE_MODE"
+  printf 'USE_OPENBOX=%q\\n' "$USE_OPENBOX"
+  cat <<'XSEOF'
 LOG_FILE="/var/log/zsme-alarm-panel.log"
-exec >>"\$LOG_FILE" 2>&1
-export FRAMEBUFFER="$FB_DEV"
+exec >>"$LOG_FILE" 2>&1
 export DISPLAY="\${DISPLAY:-:0}"
-echo "=== [\$(date '+%Y-%m-%d %H:%M:%S')] Start sesji X11 (model=$HARDWARE_MODEL, lite=$LITE_MODE, DISPLAY=\$DISPLAY, USER=\$(whoami), HOME=\$HOME, FB=\$FRAMEBUFFER) ==="
+echo "=== [$(date '+%Y-%m-%d %H:%M:%S')] Start sesji X11 (model=$HARDWARE_MODEL, lite=$LITE_MODE, DISPLAY=$DISPLAY, USER=$(whoami), HOME=$HOME, FB=$FRAMEBUFFER) ==="
 
 xset s off || true
 xset -dpms || true
@@ -1196,13 +1215,14 @@ if [ "$USE_OPENBOX" = "1" ]; then
 fi
 
 while true; do
-  echo "[\$(date '+%Y-%m-%d %H:%M:%S')] Uruchamianie zsme-alarm-panel ($HARDWARE_MODEL)..."
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] Uruchamianie zsme-alarm-panel ($HARDWARE_MODEL)..."
   /usr/local/bin/zsme-alarm-panel
-  RC=\$?
-  echo "[\$(date '+%Y-%m-%d %H:%M:%S')] zsme-alarm-panel zakonczyl sie (kod=\$RC) — restart za 2s"
+  RC=$?
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] zsme-alarm-panel zakonczyl sie (kod=$RC) — restart za 2s"
   sleep 2
 done
 XSEOF
+} > /usr/local/bin/zsme-alarm-xsession
 chmod +x /usr/local/bin/zsme-alarm-xsession
 
 echo "=== [4/5] Konfiguracja X11 dla ekranow GPIO (/dev/fb1) i uprawnien systemd ==="
