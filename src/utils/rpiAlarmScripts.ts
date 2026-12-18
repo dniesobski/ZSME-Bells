@@ -1,8 +1,9 @@
-import { RpiDisplayTarget, RpiRenderBackend } from '../types/bell';
+import { RpiDisplayTarget, RpiHardwareModel, RpiRenderBackend } from '../types/bell';
 
 export interface RpiScriptOptions {
   displayTarget?: RpiDisplayTarget;
   renderBackend?: RpiRenderBackend;
+  hardwareModel?: RpiHardwareModel;
 }
 
 export function buildRpiPythonApp(
@@ -13,12 +14,13 @@ export function buildRpiPythonApp(
   const safeUrl = (defaultControllerUrl || 'http://192.168.1.10:3000').replace(/"/g, '\\"');
   const safeTok = (defaultToken || '').replace(/"/g, '\\"');
   const defaultFb = options?.displayTarget === 'gpio_fb1' ? '/dev/fb1' : '';
+  const defaultLite = options?.hardwareModel === 'rpi1_bplus' ? 'True' : 'False';
 
   return `#!/usr/bin/env python3
 """
-ZSMEBellController - Panel Alarmowy dla Raspberry Pi 2 (Debian + Ekran Dotykowy)
-Obsluguje zarowno X11 (HDMI/DSI /dev/fb0 oraz GPIO SPI TFT /dev/fb1),
-jak i tryb bezposredniego bufora ramki (--fbdev /dev/fb1) bez X11.
+ZSMEBellController - Panel Alarmowy dla Raspberry Pi 1 B+ / 2 / 3 / 4 (Debian + Ekran Dotykowy)
+Obsluguje X11 (HDMI/DSI /dev/fb0 oraz GPIO SPI TFT /dev/fb1), tryb lekki (--lite bez Openbox dla RPi 1 B+)
+oraz bezposredni bufor ramki (--fbdev /dev/fb1) bez X11.
 """
 
 import fcntl
@@ -42,6 +44,7 @@ CONFIG_PATH = os.environ.get("ZSME_ALARM_CONFIG", "/opt/zsme-alarm-panel/config.
 DEFAULT_URL = "${safeUrl}"
 DEFAULT_TOKEN = "${safeTok}"
 DEFAULT_FBDEV = "${defaultFb}"
+DEFAULT_LITE_MODE = ${defaultLite}
 
 COLOR_PALETTE = {
     "rose": {"bg": "#be123c", "active": "#e11d48", "border": "#fda4af", "fg": "#ffffff"},
@@ -104,6 +107,7 @@ def load_config():
         "fbSwapXy": os.environ.get("ZSME_FB_SWAP_XY", "") == "1",
         "fbInvertX": os.environ.get("ZSME_FB_INVERT_X", "") == "1",
         "fbInvertY": os.environ.get("ZSME_FB_INVERT_Y", "") == "1",
+        "liteMode": os.environ.get("ZSME_LITE_MODE", "") == "1" or DEFAULT_LITE_MODE,
     }
     if os.path.exists(CONFIG_PATH):
         try:
@@ -123,10 +127,29 @@ def load_config():
                     cfg["fbInvertX"] = data["fbInvertX"]
                 if isinstance(data.get("fbInvertY"), bool):
                     cfg["fbInvertY"] = data["fbInvertY"]
+                if isinstance(data.get("liteMode"), bool):
+                    cfg["liteMode"] = data["liteMode"]
         except Exception as exc:
             print(f"[RPi Alarm] Blad odczytu konfiguracji: {exc}", file=sys.stderr)
     cfg["controllerUrl"] = cfg["controllerUrl"].rstrip("/")
     return cfg
+
+
+def detect_is_rpi1_bplus() -> bool:
+    try:
+        if hasattr(os, "uname") and os.uname().machine == "armv6l":
+            return True
+    except Exception:
+        pass
+    try:
+        if os.path.exists("/proc/device-tree/model"):
+            with open("/proc/device-tree/model", "rb") as fh:
+                model = fh.read().decode("utf-8", errors="ignore").lower()
+            if "raspberry pi model b plus" in model or "raspberry pi model b+" in model:
+                return True
+    except Exception:
+        pass
+    return False
 
 
 def api_request(controller_url: str, token: str, method: str, path: str, payload=None, timeout: float = 4.0):
@@ -154,12 +177,15 @@ def resolve_fb_device(explicit_dev: str = "") -> str:
 
 
 class RpiAlarmApp:
-    def __init__(self, root, windowed: bool = False):
+    def __init__(self, root, windowed: bool = False, lite_mode: bool = False):
         self.root = root
         cfg = load_config()
         self.controller_url = cfg["controllerUrl"]
         self.token = cfg["token"]
         self.source_name = cfg["sourceName"]
+        self.lite_mode = bool(lite_mode or cfg.get("liteMode") or detect_is_rpi1_bplus())
+        self.poll_interval_ms = 2500 if self.lite_mode else 1500
+        self.clock_interval_ms = 1000 if self.lite_mode else 500
         self.buttons_data = list(DEFAULT_BUTTONS)
         self.active_alarm = None
         self.school_name = "ZSMEBellController"
@@ -170,6 +196,8 @@ class RpiAlarmApp:
         self.pending_confirm_until = 0.0
         self.flash_tick = False
         self._last_layout_size = (0, 0)
+        self._last_render_sig = None
+        self._last_banner_sig = None
 
         self.root.title("ZSME Panel Alarmowy RPi")
         self.root.configure(bg="#020617")
@@ -178,13 +206,23 @@ class RpiAlarmApp:
         sw = max(320, self.root.winfo_screenwidth() or 480)
         sh = max(240, self.root.winfo_screenheight() or 320)
         print(
-            f"[RPi Alarm] Start X11: {sw}x{sh}, DISPLAY={os.environ.get('DISPLAY', '?')}, "
-            f"FRAMEBUFFER={os.environ.get('FRAMEBUFFER', '?')}, URL={self.controller_url}",
+            f"[RPi Alarm] Start X11: {sw}x{sh}, lite={self.lite_mode}, "
+            f"DISPLAY={os.environ.get('DISPLAY', '?')}, FRAMEBUFFER={os.environ.get('FRAMEBUFFER', '?')}, "
+            f"URL={self.controller_url}",
             flush=True,
         )
         if not windowed:
             self.root.geometry(f"{sw}x{sh}+0+0")
-            self.root.after(150, lambda: self._enter_fullscreen(sw, sh))
+            if self.lite_mode:
+                # Bezposredni pelny ekran bez czekania na Openbox (idealne dla RPi 1 B+ armv6l)
+                try:
+                    self.root.overrideredirect(True)
+                    self.root.geometry(f"{sw}x{sh}+0+0")
+                except Exception:
+                    pass
+                self.root.after(150, lambda: self._focus_window())
+            else:
+                self.root.after(150, lambda: self._enter_fullscreen(sw, sh))
         else:
             self.root.geometry("480x320" if sw <= 600 else "800x480")
 
@@ -277,6 +315,13 @@ class RpiAlarmApp:
         self.schedule_clock_tick()
         self.schedule_poll()
 
+    def _focus_window(self):
+        try:
+            self.root.lift()
+            self.root.focus_force()
+        except Exception:
+            pass
+
     def _enter_fullscreen(self, sw: int, sh: int):
         try:
             self.root.geometry(f"{sw}x{sh}+0+0")
@@ -288,11 +333,7 @@ class RpiAlarmApp:
                 self.root.overrideredirect(True)
             except Exception:
                 pass
-        try:
-            self.root.lift()
-            self.root.focus_force()
-        except Exception:
-            pass
+        self._focus_window()
 
     def _exit_fullscreen(self):
         try:
@@ -345,17 +386,21 @@ class RpiAlarmApp:
         if self.pending_confirm_id and time.time() > self.pending_confirm_until:
             self.pending_confirm_id = None
             self.render_buttons()
-        self.flash_tick = not self.flash_tick
-        self.update_banner()
-        self.root.after(500, self.schedule_clock_tick)
+        if self.active_alarm and self.active_alarm.get("active"):
+            self.flash_tick = not self.flash_tick
+            self.update_banner()
+        elif self._last_banner_sig is None:
+            self.update_banner()
+        self.root.after(self.clock_interval_ms, self.schedule_clock_tick)
 
     def schedule_poll(self):
         threading.Thread(target=self._poll_worker, daemon=True).start()
-        self.root.after(1500, self.schedule_poll)
+        self.root.after(self.poll_interval_ms, self.schedule_poll)
 
     def _poll_worker(self):
         try:
-            data = api_request(self.controller_url, self.token, "GET", "/api/alarm-panel/state", timeout=3.0)
+            timeout = 4.5 if self.lite_mode else 3.0
+            data = api_request(self.controller_url, self.token, "GET", "/api/alarm-panel/state", timeout=timeout)
             self.root.after(0, lambda d=data: self._apply_state(d))
         except urllib.error.HTTPError as err:
             msg = f"Blad HTTP {err.code} (sprawdz token RPi)"
@@ -371,18 +416,23 @@ class RpiAlarmApp:
             self.school_name = data["schoolName"]
             compact = self._last_layout_size[0] <= 560
             suffix = "RPi" if compact else "Panel Alarmowy RPi"
-            self.lbl_school.config(text=f"{self.school_name} — {suffix}")
+            new_title = f"{self.school_name} — {suffix}"
+            if self.lbl_school.cget("text") != new_title:
+                self.lbl_school.config(text=new_title)
         if isinstance(data.get("buttons"), list) and len(data["buttons"]) >= 4:
             self.buttons_data = data["buttons"][:4]
         self.active_alarm = data.get("activeAlarm")
-        self.lbl_conn.config(text="OK" if self._last_layout_size[0] <= 400 else "POLACZONO", bg="#064e3b", fg="#6ee7b7")
+        conn_txt = "OK" if self._last_layout_size[0] <= 400 else "POLACZONO"
+        if self.lbl_conn.cget("text") != conn_txt:
+            self.lbl_conn.config(text=conn_txt, bg="#064e3b", fg="#6ee7b7")
         self.render_buttons()
         self.update_banner()
 
     def _apply_error(self, msg: str):
         self.connected = False
         self.last_error = msg
-        self.lbl_conn.config(text="OFFLINE", bg="#7f1d1d", fg="#fecaca")
+        if self.lbl_conn.cget("text") != "OFFLINE":
+            self.lbl_conn.config(text="OFFLINE", bg="#7f1d1d", fg="#fecaca")
         self.update_banner()
 
     def update_banner(self):
@@ -390,20 +440,37 @@ class RpiAlarmApp:
             label = self.active_alarm.get("label") or "ALARM AKTYWNY"
             by = self.active_alarm.get("triggeredBy") or ""
             bg = "#dc2626" if self.flash_tick else "#991b1b"
-            self.banner.config(bg=bg, highlightbackground="#fecaca")
+            border = "#fecaca"
+            fg = "#ffffff"
             txt = f"AKTYWNY: {label.upper()}" if self._last_layout_size[0] <= 520 else f"AKTYWNY SYGNAL: {label.upper()}  |  {by}"
-            self.lbl_banner.config(bg=bg, fg="#ffffff", text=txt)
         elif self.last_error:
-            self.banner.config(bg="#451a03", highlightbackground="#f59e0b")
-            self.lbl_banner.config(bg="#451a03", fg="#fde68a", text=self.last_error)
+            bg, border, fg = "#451a03", "#f59e0b", "#fde68a"
+            txt = self.last_error
         else:
-            self.banner.config(bg="#0f172a", highlightbackground="#334155")
+            bg, border, fg = "#0f172a", "#334155", "#94a3b8"
             txt = "STAN NORMALNY — Dotknij przycisku" if self._last_layout_size[0] <= 520 else "STAN NORMALNY — Dotknij przycisku, aby wywolac lub odwolac alarm"
-            self.lbl_banner.config(bg="#0f172a", fg="#94a3b8", text=txt)
+        sig = (bg, border, fg, txt)
+        if sig == self._last_banner_sig:
+            return
+        self._last_banner_sig = sig
+        self.banner.config(bg=bg, highlightbackground=border)
+        self.lbl_banner.config(bg=bg, fg=fg, text=txt)
 
     def render_buttons(self):
         active_id = self.active_alarm.get("buttonId") if self.active_alarm and self.active_alarm.get("active") else None
         compact = self._last_layout_size[0] <= 520
+        sig = (
+            compact,
+            active_id,
+            self.pending_confirm_id if (self.pending_confirm_id and time.time() <= self.pending_confirm_until) else None,
+            tuple(
+                (b.get("id"), bool(b.get("enabled", True)), b.get("color"), b.get("shortLabel"), b.get("label"), b.get("description"))
+                for b in self.buttons_data
+            ),
+        )
+        if sig == self._last_render_sig:
+            return
+        self._last_render_sig = sig
         for idx, btn_cfg in enumerate(self.buttons_data):
             bid = btn_cfg.get("id") or DEFAULT_BUTTONS[idx]["id"]
             if bid not in self.btn_widgets:
@@ -500,7 +567,14 @@ class DirectFramebufferApp:
     FBIOGET_VSCREENINFO = 0x4600
     FBIOGET_FSCREENINFO = 0x4602
 
-    def __init__(self, fb_device: str, swap_xy: bool = False, invert_x: bool = False, invert_y: bool = False):
+    def __init__(
+        self,
+        fb_device: str,
+        swap_xy: bool = False,
+        invert_x: bool = False,
+        invert_y: bool = False,
+        lite_mode: bool = False,
+    ):
         try:
             from PIL import Image, ImageDraw, ImageFont
         except ImportError:
@@ -515,6 +589,8 @@ class DirectFramebufferApp:
         self.controller_url = cfg["controllerUrl"]
         self.token = cfg["token"]
         self.source_name = cfg["sourceName"]
+        self.lite_mode = bool(lite_mode or cfg.get("liteMode") or detect_is_rpi1_bplus())
+        self.poll_interval = 2.5 if self.lite_mode else 1.5
         self.fb_device = resolve_fb_device(fb_device or cfg.get("fbdev") or "")
         self.swap_xy = swap_xy or bool(cfg.get("fbSwapXy"))
         self.invert_x = invert_x or bool(cfg.get("fbInvertX"))
@@ -716,29 +792,41 @@ class DirectFramebufferApp:
         self._write_frame(img)
 
     def _poll_loop(self):
+        last_sig = None
         while True:
             try:
-                data = api_request(self.controller_url, self.token, "GET", "/api/alarm-panel/state", timeout=3.0)
+                timeout = 4.5 if self.lite_mode else 3.0
+                data = api_request(self.controller_url, self.token, "GET", "/api/alarm-panel/state", timeout=timeout)
                 with self.lock:
+                    new_school = data["schoolName"] if isinstance(data.get("schoolName"), str) else self.school_name
+                    new_buttons = data["buttons"][:4] if isinstance(data.get("buttons"), list) and len(data["buttons"]) >= 4 else self.buttons_data
+                    new_alarm = data.get("activeAlarm")
+                    sig = json.dumps([True, "", new_school, new_alarm, new_buttons], sort_keys=True)
                     self.connected = True
                     self.last_error = ""
-                    if isinstance(data.get("schoolName"), str):
-                        self.school_name = data["schoolName"]
-                    if isinstance(data.get("buttons"), list) and len(data["buttons"]) >= 4:
-                        self.buttons_data = data["buttons"][:4]
-                    self.active_alarm = data.get("activeAlarm")
-                    self.dirty = True
+                    self.school_name = new_school
+                    self.buttons_data = new_buttons
+                    self.active_alarm = new_alarm
+                    if sig != last_sig:
+                        last_sig = sig
+                        self.dirty = True
             except urllib.error.HTTPError as err:
+                msg = f"Blad HTTP {err.code} (token RPi)"
                 with self.lock:
-                    self.connected = False
-                    self.last_error = f"Blad HTTP {err.code} (token RPi)"
-                    self.dirty = True
+                    if self.connected or self.last_error != msg:
+                        self.connected = False
+                        self.last_error = msg
+                        last_sig = None
+                        self.dirty = True
             except Exception as exc:
+                msg = f"Brak polaczenia ({type(exc).__name__})"
                 with self.lock:
-                    self.connected = False
-                    self.last_error = f"Brak polaczenia ({type(exc).__name__})"
-                    self.dirty = True
-            time.sleep(1.5)
+                    if self.connected or self.last_error != msg:
+                        self.connected = False
+                        self.last_error = msg
+                        last_sig = None
+                        self.dirty = True
+            time.sleep(self.poll_interval)
 
     def _trigger_button(self, bid: str):
         with self.lock:
@@ -881,12 +969,13 @@ class DirectFramebufferApp:
                 should_draw = self.dirty
             if should_draw:
                 self.render()
-            time.sleep(0.15)
+            time.sleep(0.25 if self.lite_mode else 0.15)
 
 
 def main():
     args = sys.argv[1:]
     windowed = "--windowed" in args
+    lite_mode = "--lite" in args
     use_fbdev = "--fbdev" in args
     fb_dev = ""
     if use_fbdev:
@@ -900,13 +989,14 @@ def main():
             swap_xy="--swap-xy" in args,
             invert_x="--invert-x" in args,
             invert_y="--invert-y" in args,
+            lite_mode=lite_mode,
         )
         app.run()
         return
 
     try:
         root = tk.Tk()
-        RpiAlarmApp(root, windowed=windowed)
+        RpiAlarmApp(root, windowed=windowed, lite_mode=lite_mode)
         root.mainloop()
     except Exception:
         import traceback
@@ -929,20 +1019,23 @@ export function buildRpiInstallScript(
   const safeTok = (defaultToken || '').replace(/'/g, "'\\''");
   const displayTarget = options?.displayTarget || 'auto';
   const renderBackend = options?.renderBackend || 'x11';
+  const hardwareModel = options?.hardwareModel || 'auto';
 
   return `#!/usr/bin/env bash
 set -euo pipefail
 
-# Instalator panelu alarmowego ZSMEBellController dla Raspberry Pi 2 (Debian / RPi OS)
+# Instalator panelu alarmowego ZSMEBellController dla Raspberry Pi 1 B+ / 2 / 3 / 4 (Debian / RPi OS)
 # Obsluguje wyswietlacze HDMI/DSI (/dev/fb0) oraz GPIO/SPI TFT (/dev/fb1)
+# Zawiera specjalny lekki profil dla Raspberry Pi 1 Model B+ (armv6l, 512 MB RAM, bez Openbox)
 # Uruchom jako root lub z sudo: sudo bash install_rpi_alarm.sh
 
 APP_DIR="/opt/zsme-alarm-panel"
 CONTROLLER_URL="\${1:-${safeUrl}}"
 ALARM_TOKEN="\${2:-${safeTok}}"
-PANEL_NAME="\${3:-Panel Dotykowy RPi 2}"
+PANEL_NAME="\${3:-Panel Dotykowy RPi}"
 DISPLAY_TARGET="\${4:-${displayTarget}}"   # auto | gpio_fb1 | hdmi_fb0
 RENDER_BACKEND="\${5:-${renderBackend}}"   # x11 | fbdev
+HARDWARE_MODEL="\${6:-${hardwareModel}}"   # auto | rpi1_bplus | rpi2_plus
 KIOSK_USER="\${SUDO_USER:-pi}"
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -960,9 +1053,29 @@ else
   USER_HOME="$(getent passwd "$KIOSK_USER" | cut -d: -f6 || true)"
   [ -n "$USER_HOME" ] || USER_HOME="/home/$KIOSK_USER"
 fi
+
+# Auto-detekcja Raspberry Pi 1 Model B+ (armv6l, 512 MB RAM)
+CPU_ARCH="$(uname -m 2>/dev/null || echo 'unknown')"
+BOARD_MODEL="$(tr -d '\\0' </proc/device-tree/model 2>/dev/null || echo 'nieznany')"
+LITE_MODE="false"
+USE_OPENBOX="1"
+if [ "$HARDWARE_MODEL" = "rpi1_bplus" ]; then
+  LITE_MODE="true"
+  USE_OPENBOX="0"
+elif [ "$HARDWARE_MODEL" = "auto" ]; then
+  if [ "$CPU_ARCH" = "armv6l" ] || echo "$BOARD_MODEL" | grep -qiE 'Model B Plus|Model B\\+|Zero'; then
+    HARDWARE_MODEL="rpi1_bplus"
+    LITE_MODE="true"
+    USE_OPENBOX="0"
+  else
+    HARDWARE_MODEL="rpi2_plus"
+  fi
+fi
+
+echo "Model plytki: $BOARD_MODEL ($CPU_ARCH) -> profil=$HARDWARE_MODEL (liteMode=$LITE_MODE)"
 echo "Uzytkownik kiosku: $KIOSK_USER:$KIOSK_GROUP (HOME=$USER_HOME)"
 
-echo "=== [1/5] Wykrywanie wyswietlacza Raspberry Pi 2 (HDMI vs GPIO SPI /dev/fb1) ==="
+echo "=== [1/5] Wykrywanie wyswietlacza Raspberry Pi (HDMI vs GPIO SPI /dev/fb1) ==="
 FB_DEV="/dev/fb0"
 if [ "$DISPLAY_TARGET" = "gpio_fb1" ]; then
   if [ -e /dev/fb1 ]; then
@@ -990,17 +1103,22 @@ for fb in /sys/class/graphics/fb*; do
   echo " - $(basename "$fb"): $(cat "$fb/name" 2>/dev/null || echo '?') ($(cat "$fb/virtual_size" 2>/dev/null || echo '?'))"
 done
 
-echo "=== [2/5] Aktualizacja pakietow i instalacja sterownikow ekranu ($RENDER_BACKEND) ==="
+echo "=== [2/5] Aktualizacja pakietow i instalacja sterownikow ekranu ($RENDER_BACKEND / $HARDWARE_MODEL) ==="
 apt-get update
-apt-get install -y python3 curl fonts-dejavu-core
+apt-get install -y --no-install-recommends python3 curl fonts-dejavu-core
 
 if [ "$RENDER_BACKEND" = "fbdev" ]; then
-  apt-get install -y python3-pil python3-evdev
-  apt-get install -y python3-tk || true
+  apt-get install -y --no-install-recommends python3-pil python3-evdev
 else
-  apt-get install -y python3-tk unclutter xserver-xorg xinit openbox x11-xserver-utils \\
-    xserver-xorg-video-fbdev xserver-xorg-input-libinput
-  apt-get install -y xserver-xorg-input-evdev python3-pil python3-evdev || true
+  if [ "$LITE_MODE" = "true" ]; then
+    echo "Tryb lekki Raspberry Pi 1 B+: instalacja minimalnego X11 bez Openbox (szybszy start i mniej RAM)..."
+    apt-get install -y --no-install-recommends python3-tk xserver-xorg-core xinit x11-xserver-utils \\
+      xserver-xorg-video-fbdev xserver-xorg-input-evdev xserver-xorg-input-libinput
+  else
+    apt-get install -y python3-tk unclutter xserver-xorg xinit openbox x11-xserver-utils \\
+      xserver-xorg-video-fbdev xserver-xorg-input-libinput
+    apt-get install -y xserver-xorg-input-evdev python3-pil python3-evdev || true
+  fi
 fi
 
 echo "=== [3/5] Zapisywanie konfiguracji i aplikacji w $APP_DIR ==="
@@ -1013,7 +1131,9 @@ cat > "$APP_DIR/config.json" <<EOF
   "sourceName": "$PANEL_NAME",
   "fbdev": "$FB_DEV",
   "displayTarget": "$DISPLAY_TARGET",
-  "renderBackend": "$RENDER_BACKEND"
+  "renderBackend": "$RENDER_BACKEND",
+  "hardwareModel": "$HARDWARE_MODEL",
+  "liteMode": $LITE_MODE
 }
 EOF
 chmod 640 "$APP_DIR/config.json"
@@ -1029,10 +1149,15 @@ touch "$LOG_FILE"
 chown "$KIOSK_USER:$KIOSK_GROUP" "$LOG_FILE" || true
 chmod 664 "$LOG_FILE" || true
 
+LITE_FLAG=""
+if [ "$LITE_MODE" = "true" ]; then
+  LITE_FLAG="--lite"
+fi
+
 if [ "$RENDER_BACKEND" = "fbdev" ]; then
   cat > /usr/local/bin/zsme-alarm-panel <<BINEOF
 #!/usr/bin/env bash
-exec python3 -u /opt/zsme-alarm-panel/rpi_alarm_panel.py --fbdev "$FB_DEV" "\$@"
+exec python3 -u /opt/zsme-alarm-panel/rpi_alarm_panel.py --fbdev "$FB_DEV" $LITE_FLAG "\$@"
 BINEOF
 else
   if ! python3 -c "import tkinter" >/dev/null 2>&1; then
@@ -1043,7 +1168,7 @@ else
 #!/usr/bin/env bash
 export FRAMEBUFFER="$FB_DEV"
 export DISPLAY="\${DISPLAY:-:0}"
-exec python3 -u /opt/zsme-alarm-panel/rpi_alarm_panel.py "\$@"
+exec python3 -u /opt/zsme-alarm-panel/rpi_alarm_panel.py $LITE_FLAG "\$@"
 BINEOF
 fi
 chmod +x /usr/local/bin/zsme-alarm-panel
@@ -1054,23 +1179,24 @@ LOG_FILE="/var/log/zsme-alarm-panel.log"
 exec >>"\$LOG_FILE" 2>&1
 export FRAMEBUFFER="$FB_DEV"
 export DISPLAY="\${DISPLAY:-:0}"
-echo "=== [\$(date '+%Y-%m-%d %H:%M:%S')] Start sesji X11 (DISPLAY=\$DISPLAY, USER=\$(whoami), HOME=\$HOME, FB=\$FRAMEBUFFER) ==="
+echo "=== [\$(date '+%Y-%m-%d %H:%M:%S')] Start sesji X11 (model=$HARDWARE_MODEL, lite=$LITE_MODE, DISPLAY=\$DISPLAY, USER=\$(whoami), HOME=\$HOME, FB=\$FRAMEBUFFER) ==="
 
 xset s off || true
 xset -dpms || true
 xset s noblank || true
 
-if command -v unclutter >/dev/null 2>&1; then
-  unclutter -idle 0.5 -root &
-fi
-
-if command -v openbox >/dev/null 2>&1; then
-  openbox &
-  sleep 1
+if [ "$USE_OPENBOX" = "1" ]; then
+  if command -v unclutter >/dev/null 2>&1; then
+    unclutter -idle 0.5 -root &
+  fi
+  if command -v openbox >/dev/null 2>&1; then
+    openbox &
+    sleep 1
+  fi
 fi
 
 while true; do
-  echo "[\$(date '+%Y-%m-%d %H:%M:%S')] Uruchamianie zsme-alarm-panel..."
+  echo "[\$(date '+%Y-%m-%d %H:%M:%S')] Uruchamianie zsme-alarm-panel ($HARDWARE_MODEL)..."
   /usr/local/bin/zsme-alarm-panel
   RC=\$?
   echo "[\$(date '+%Y-%m-%d %H:%M:%S')] zsme-alarm-panel zakonczyl sie (kod=\$RC) — restart za 2s"
@@ -1211,7 +1337,11 @@ fi
 
 cat > /usr/local/bin/zsme-alarm-diagnose <<'DIAGEOF'
 #!/usr/bin/env bash
-echo "=== ZSMEBellController RPi 2 Diagnostyka Ekranu ==="
+echo "=== ZSMEBellController RPi (1 B+ / 2 / 3 / 4) Diagnostyka Ekranu ==="
+echo "Model sprzetu: $(tr -d '\\0' </proc/device-tree/model 2>/dev/null || echo 'nieznany') ($(uname -m))"
+echo "Pamiec RAM:"
+free -h 2>/dev/null | head -n 2 || true
+echo ""
 echo "Framebuffer devices:"
 ls -l /dev/fb* 2>/dev/null || echo "Brak /dev/fb*"
 for fb in /sys/class/graphics/fb*; do

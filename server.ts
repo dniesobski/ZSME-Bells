@@ -45,6 +45,7 @@ import {
   RemoteBellFile,
   RemoteBellScanResult,
   RpiDisplayTarget,
+  RpiHardwareModel,
   RpiRenderBackend,
   SoundTrack,
   SystemMetricsPoint,
@@ -311,6 +312,12 @@ function normalizeAlarmConfigOnBoot(raw: unknown): { value: AlarmSystemConfig; c
   )
     ? (src.rpiRenderBackend as RpiRenderBackend)
     : 'x11';
+  const validHardwareModels: RpiHardwareModel[] = ['auto', 'rpi1_bplus', 'rpi2_plus'];
+  const rpiHardwareModel: RpiHardwareModel = validHardwareModels.includes(
+    src.rpiHardwareModel as RpiHardwareModel
+  )
+    ? (src.rpiHardwareModel as RpiHardwareModel)
+    : 'auto';
 
   return {
     changed,
@@ -324,6 +331,7 @@ function normalizeAlarmConfigOnBoot(raw: unknown): { value: AlarmSystemConfig; c
         typeof src.pauseSchoolBellsDuringAlarm === 'boolean' ? src.pauseSchoolBellsDuringAlarm : true,
       rpiDisplayTarget,
       rpiRenderBackend,
+      rpiHardwareModel,
     },
   };
 }
@@ -5767,9 +5775,11 @@ function resolveRpiScriptParams(req: Request) {
   const alarmCfg = getAlarmSystemConfig();
   const validTargets: RpiDisplayTarget[] = ['auto', 'gpio_fb1', 'hdmi_fb0'];
   const validBackends: RpiRenderBackend[] = ['x11', 'fbdev'];
+  const validModels: RpiHardwareModel[] = ['auto', 'rpi1_bplus', 'rpi2_plus'];
 
   const qDisplay = typeof req.query.display === 'string' ? req.query.display.trim() : '';
   const qBackend = typeof req.query.backend === 'string' ? req.query.backend.trim() : '';
+  const qModel = typeof req.query.model === 'string' ? req.query.model.trim() : '';
 
   const displayTarget: RpiDisplayTarget = validTargets.includes(qDisplay as RpiDisplayTarget)
     ? (qDisplay as RpiDisplayTarget)
@@ -5777,12 +5787,15 @@ function resolveRpiScriptParams(req: Request) {
   const renderBackend: RpiRenderBackend = validBackends.includes(qBackend as RpiRenderBackend)
     ? (qBackend as RpiRenderBackend)
     : alarmCfg.rpiRenderBackend || 'x11';
+  const hardwareModel: RpiHardwareModel = validModels.includes(qModel as RpiHardwareModel)
+    ? (qModel as RpiHardwareModel)
+    : alarmCfg.rpiHardwareModel || 'auto';
 
   const controllerOrigin = resolveSafeControllerOrigin(req, alarmCfg.controllerHostUrl);
   return {
     controllerOrigin,
     token: alarmCfg.rpiApiKey,
-    options: { displayTarget, renderBackend },
+    options: { displayTarget, renderBackend, hardwareModel },
   };
 }
 

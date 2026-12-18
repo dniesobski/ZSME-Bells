@@ -22,6 +22,7 @@ export type AlarmButtonId = 'alarm_1' | 'alarm_2' | 'alarm_3' | 'alarm_cancel';
 export type AlarmButtonColor = 'rose' | 'amber' | 'violet' | 'sky' | 'emerald';
 export type RpiDisplayTarget = 'auto' | 'gpio_fb1' | 'hdmi_fb0';
 export type RpiRenderBackend = 'x11' | 'fbdev';
+export type RpiHardwareModel = 'auto' | 'rpi1_bplus' | 'rpi2_plus';
 
 export interface AlarmButtonConfig {
   id: AlarmButtonId;
@@ -47,6 +48,7 @@ export interface AlarmSystemConfig {
   pauseSchoolBellsDuringAlarm: boolean;
   rpiDisplayTarget?: RpiDisplayTarget;
   rpiRenderBackend?: RpiRenderBackend;
+  rpiHardwareModel?: RpiHardwareModel;
 }
 
 export interface ActiveAlarmState {

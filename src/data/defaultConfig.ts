@@ -16,6 +16,7 @@ export const DEFAULT_ALARM_CONFIG: AlarmSystemConfig = {
   pauseSchoolBellsDuringAlarm: true,
   rpiDisplayTarget: 'auto',
   rpiRenderBackend: 'x11',
+  rpiHardwareModel: 'auto',
   buttons: [
     {
       id: 'alarm_1',

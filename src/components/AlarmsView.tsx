@@ -26,6 +26,7 @@ import {
   AlarmSystemConfig,
   AppConfig,
   RpiDisplayTarget,
+  RpiHardwareModel,
   RpiRenderBackend,
   SoundTrack,
   SystemStatus,
@@ -101,6 +102,7 @@ function normalizeClientAlarmConfig(raw?: AlarmSystemConfig): AlarmSystemConfig 
       typeof src.pauseSchoolBellsDuringAlarm === 'boolean' ? src.pauseSchoolBellsDuringAlarm : true,
     rpiDisplayTarget: src.rpiDisplayTarget || 'auto',
     rpiRenderBackend: src.rpiRenderBackend || 'x11',
+    rpiHardwareModel: src.rpiHardwareModel || 'auto',
     buttons,
   };
 }
@@ -154,8 +156,9 @@ export const AlarmsView: React.FC<AlarmsViewProps> = ({
     () => ({
       displayTarget: draft.rpiDisplayTarget || 'auto',
       renderBackend: draft.rpiRenderBackend || 'x11',
+      hardwareModel: draft.rpiHardwareModel || 'auto',
     }),
-    [draft.rpiDisplayTarget, draft.rpiRenderBackend]
+    [draft.rpiDisplayTarget, draft.rpiRenderBackend, draft.rpiHardwareModel]
   );
 
   const pythonScriptContent = useMemo(
@@ -173,8 +176,9 @@ export const AlarmsView: React.FC<AlarmsViewProps> = ({
     if (draft.rpiApiKey) params.set('token', draft.rpiApiKey);
     params.set('display', draft.rpiDisplayTarget || 'auto');
     params.set('backend', draft.rpiRenderBackend || 'x11');
+    params.set('model', draft.rpiHardwareModel || 'auto');
     return params.toString();
-  }, [draft.rpiApiKey, draft.rpiDisplayTarget, draft.rpiRenderBackend]);
+  }, [draft.rpiApiKey, draft.rpiDisplayTarget, draft.rpiRenderBackend, draft.rpiHardwareModel]);
 
   const installScriptUrl = `${effectiveControllerUrl}/api/alarm-panel/scripts/install_rpi_alarm.sh?${scriptQuery}`;
   const pythonScriptUrl = `${effectiveControllerUrl}/api/alarm-panel/scripts/rpi_alarm_panel.py?${scriptQuery}`;
@@ -932,11 +936,34 @@ FRAMEBUFFER=/dev/fb1 DISPLAY=:0 chromium --kiosk --noerrdialogs --disable-infoba
 
         {rpiModeTab === 'python' ? (
           <div className="space-y-4 text-xs">
-            {/* GPIO vs HDMI Display Target & Backend Selector */}
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 bg-slate-900/75 border border-slate-700/70 rounded-xl p-4">
+            {/* Hardware Model, GPIO vs HDMI Display Target & Backend Selector */}
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 bg-slate-900/75 border border-slate-700/70 rounded-xl p-4">
               <div>
                 <label className="block font-semibold text-slate-200 mb-1.5">
-                  Typ wyświetlacza w Raspberry Pi 2 (GPIO vs port dedykowany)
+                  Model Raspberry Pi
+                </label>
+                <select
+                  value={draft.rpiHardwareModel || 'auto'}
+                  onChange={(e) =>
+                    setDraft((prev) => ({
+                      ...prev,
+                      rpiHardwareModel: e.target.value as RpiHardwareModel,
+                    }))
+                  }
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-slate-200 focus:outline-none focus:border-amber-400"
+                >
+                  <option value="auto">Automatycznie (wykrywa armv6l / RPi 1 B+ oraz RPi 2+)</option>
+                  <option value="rpi1_bplus">Raspberry Pi 1 Model B+ (armv6l, 512 MB RAM — tryb lekki)</option>
+                  <option value="rpi2_plus">Raspberry Pi 2 / 3 / 4 (standardowy kiosk)</option>
+                </select>
+                <p className="text-[11px] text-slate-400 mt-1.5">
+                  Dla <strong>Raspberry Pi 1 B+</strong> instalator pomija ciężki <code className="text-amber-300">Openbox</code>, instaluje minimalne pakiety i ogranicza obciążenie procesora oraz magistrali SPI.
+                </p>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-200 mb-1.5">
+                  Typ wyświetlacza (GPIO vs port dedykowany)
                 </label>
                 <select
                   value={draft.rpiDisplayTarget || 'auto'}
@@ -971,11 +998,11 @@ FRAMEBUFFER=/dev/fb1 DISPLAY=:0 chromium --kiosk --noerrdialogs --disable-infoba
                   }
                   className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-slate-200 focus:outline-none focus:border-amber-400"
                 >
-                  <option value="x11">X11 Kiosk (Openbox + Tkinter — obsługuje kalibrację dotyku X11)</option>
+                  <option value="x11">X11 Kiosk (Tkinter — obsługuje kalibrację dotyku X11)</option>
                   <option value="fbdev">Bezpośredni Framebuffer (bez X11 — bezpośrednio na /dev/fb1 lub /dev/fb0)</option>
                 </select>
                 <p className="text-[11px] text-slate-400 mt-1.5">
-                  Jeśli mimo konfiguracji X11 ekran GPIO nie wyświetla okna, przełącz na <strong>Bezpośredni Framebuffer</strong> (pisze piksele wprost do <code className="text-amber-300">/dev/fb1</code> bez serwera X11).
+                  Jeśli mimo konfiguracji X11 ekran GPIO nie wyświetla okna (lub chcesz jeszcze mniej RAM na RPi 1 B+), przełącz na <strong>Bezpośredni Framebuffer</strong>.
                 </p>
               </div>
             </div>
@@ -1158,6 +1185,10 @@ FRAMEBUFFER=/dev/fb1 DISPLAY=:0 chromium --kiosk --noerrdialogs --disable-infoba
             <pre className="bg-slate-950 border border-slate-800 rounded-xl p-4 text-[11px] font-mono text-sky-300 overflow-x-auto leading-relaxed">
               {chromiumKioskCommands}
             </pre>
+
+            <div className="bg-amber-950/25 border border-amber-700/50 rounded-xl p-3.5 text-[11px] text-amber-100/90">
+              <strong>Uwaga dla Raspberry Pi 1 Model B+ (512 MB RAM / armv6l):</strong> Przeglądarka Chromium jest zbyt ciężka dla tej płytki — użyj zakładki <strong>Aplikacja Natywna Python</strong> z profilem <strong>Raspberry Pi 1 Model B+ (tryb lekki)</strong> lub silnikiem <strong>Bezpośredni Framebuffer</strong>.
+            </div>
           </div>
         )}
       </div>
